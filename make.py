@@ -5,7 +5,6 @@ import re
 import tempfile
 import traceback
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
 
@@ -258,25 +257,11 @@ class RomPorter:
         if "system" not in self.image_files:
             self.log("Firmware contains no system image")
             return -1
-        items = list(self.image_files.items())
-        workers = min(len(items), os.cpu_count() or 4)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                name: (
-                    os.path.join(self.images_dir, name),
-                    pool.submit(
-                        self._unpack_image,
-                        name,
-                        path,
-                        os.path.join(self.images_dir, name),
-                    ),
-                )
-                for name, path in items
-            }
-            for name, (out, future) in futures.items():
-                if future.result() != 0:
-                    return -1
-                self.partition_dirs[name] = out
+        for name, path in self.image_files.items():
+            out = os.path.join(self.images_dir, name)
+            if self._unpack_image(name, path, out) != 0:
+                return -1
+            self.partition_dirs[name] = out
         return 0
 
     def _extract_firmware(self, archive_path: str) -> int:

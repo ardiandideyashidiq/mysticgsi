@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use regex::Regex;
 
+use crate::erofs::ErofsImage;
+
 const BLOCK_SIZE: usize = 4096;
 const EXT4_SUPER_OFFSET: u64 = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -961,13 +963,85 @@ fn build_dir_blocks(entries: &[(u32, u8, &[u8])]) -> Vec<[u8; BLOCK_SIZE]> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
+struct FastErofsReader {
+    layers: Vec<(String, ErofsImage)>,
+    index: HashMap<String, (usize, u64)>,
+    upper_dirs: Vec<PathBuf>,
+}
+
+impl FastErofsReader {
+    fn open(layer_specs: &[(String, PathBuf)], upper_dirs: &[PathBuf]) -> Result<Self, String> {
+        let mut layers = Vec::with_capacity(layer_specs.len());
+        let mut index = HashMap::new();
+        for (prefix, img_path) in layer_specs {
+            let erofs = ErofsImage::open(img_path)?;
+            let entries = erofs.walk_all()?;
+            let layer_idx = layers.len();
+            let norm_prefix = prefix.trim_end_matches('/');
+            for e in entries {
+                if (e.mode & 0o170000) != 0o100000 {
+                    continue;
+                }
+                let full_path = if norm_prefix.is_empty() {
+                    e.path
+                } else {
+                    format!("{norm_prefix}{}", e.path)
+                };
+                index.insert(full_path, (layer_idx, e.nid));
+            }
+            layers.push((norm_prefix.to_string(), erofs));
+        }
+        Ok(Self {
+            layers,
+            index,
+            upper_dirs: upper_dirs.to_vec(),
+        })
+    }
+
+    fn read_unmodified(&self, rel_path: &Path, expected_size: u64) -> Option<Vec<u8>> {
+        let rel_str = rel_path.to_string_lossy();
+        let abs_path = format!("/{rel_str}");
+        let &(layer_idx, nid) = self.index.get(&abs_path)?;
+        let (prefix, erofs) = &self.layers[layer_idx];
+        let layer_rel = if prefix.is_empty() {
+            rel_str.as_ref()
+        } else {
+            abs_path
+                .strip_prefix(prefix)
+                .map(|s| s.trim_start_matches('/'))
+                .unwrap_or(rel_str.as_ref())
+        };
+        for up in &self.upper_dirs {
+            if fs::symlink_metadata(up.join(rel_path)).is_ok()
+                || fs::symlink_metadata(up.join(layer_rel)).is_ok()
+            {
+                return None;
+            }
+        }
+        let inode = erofs.read_inode(nid).ok()?;
+        let data = erofs.read_file(&inode).ok()?;
+        if data.len() as u64 == expected_size {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn populate_ext4(
     image_path: &Path,
     source_dir: &Path,
     fs_config_dir: Option<&Path>,
     file_contexts_path: Option<&Path>,
     timestamp: u32,
+    erofs_layers: &[(String, PathBuf)],
+    upper_dirs: &[PathBuf],
 ) -> Result<(), String> {
+    let fast_erofs = if erofs_layers.is_empty() {
+        None
+    } else {
+        Some(FastErofsReader::open(erofs_layers, upper_dirs)?)
+    };
     let fs_cfg = FsConfig::load(fs_config_dir);
     let fc = FileContexts::load(file_contexts_path)?;
     let mut img = Ext4Image::open(image_path)
@@ -1034,7 +1108,16 @@ pub fn populate_ext4(
             .par_iter()
             .map(|&idx| {
                 if let NodeKind::File { ref host_path, size } = nodes[idx].kind {
-                    let mut buf = fs::read(host_path)?;
+                    let mut buf = fast_erofs
+                        .as_ref()
+                        .and_then(|fe| {
+                            host_path
+                                .strip_prefix(source_dir)
+                                .ok()
+                                .and_then(|rel| fe.read_unmodified(rel, size))
+                        })
+                        .map(Ok)
+                        .unwrap_or_else(|| fs::read(host_path))?;
                     let padded = (size as usize).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
                     buf.resize(padded, 0);
                     Ok((idx, buf))

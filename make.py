@@ -610,6 +610,10 @@ class RomPorter:
                         fsops.disk_usage(source_dir) * 1.05
                         + 32 * 1024 * 1024
                     )
+                    if part == "system" and self._fuse is not None:
+                        erofs_layers, upper_dirs = self._fuse.fast_read_args()
+                        options["erofs_layers"] = erofs_layers
+                        options["upper_dirs"] = upper_dirs
                     rc = tools.build_system_image(system_size=size, **options)
                 if (
                     rc != 0

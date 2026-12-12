@@ -163,6 +163,8 @@ def build_system_image(
     logger=None,
     mount_point: str = "/",
     partition_dirs: Optional[dict[str, str]] = None,
+    erofs_layers: Optional[list[tuple[str, str]]] = None,
+    upper_dirs: Optional[list[str]] = None,
 ) -> int:
     """
     Builds an ext4 image of system_size bytes from source_dir. SELinux
@@ -263,6 +265,10 @@ def build_system_image(
                 "--file-contexts",
                 Path(file_contexts_path).resolve().as_posix(),
             ]
+        for prefix, img_path in erofs_layers or ():
+            fast_cmd += ["--erofs-layer", f"{prefix}={img_path}"]
+        for up_dir in upper_dirs or ():
+            fast_cmd += ["--upper-dir", up_dir]
         rc = _run_step("mystic-fast", fast_cmd, env, output_image, log)
         if rc != 0:
             return rc
@@ -307,6 +313,8 @@ def build_erofs_image(
     logger=None,
     mount_point: str = "/",
     partition_dirs: Optional[dict[str, str]] = None,
+    erofs_layers: Optional[list[tuple[str, str]]] = None,
+    upper_dirs: Optional[list[str]] = None,
 ) -> int:
     """
     Builds an EROFS image from source_dir compressed with compressor (one

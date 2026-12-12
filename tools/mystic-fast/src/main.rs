@@ -9,7 +9,7 @@ fn usage() -> ! {
          mystic-fast rmrf PATH...\n  \
          mystic-fast add-hashtree-footer --image IMG --partition_name PART --algorithm ALG --key PEM\n  \
          mystic-fast verify-image --image IMG [--key PEM]\n  \
-         mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC]\n  \
+         mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC] [--erofs-layer PREFIX=IMG]... [--upper-dir DIR]...\n  \
          mystic-fast erofs-index --image IMG\n  \
          mystic-fast erofs-cat --image IMG --path PATH"
     );
@@ -147,6 +147,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut fs_config: Option<PathBuf> = None;
             let mut file_contexts: Option<PathBuf> = None;
             let mut timestamp: u32 = 1_230_768_000;
+            let mut erofs_layers: Vec<(String, PathBuf)> = Vec::new();
+            let mut upper_dirs: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.to_string_lossy().as_ref() {
                     "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
@@ -160,6 +162,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "--timestamp" => {
                         timestamp = next_val(&mut args, "--timestamp").parse()?;
                     }
+                    "--erofs-layer" => {
+                        let spec = next_val(&mut args, "--erofs-layer");
+                        let Some((prefix, img)) = spec.split_once('=') else {
+                            usage();
+                        };
+                        erofs_layers.push((prefix.to_string(), PathBuf::from(img)));
+                    }
+                    "--upper-dir" => {
+                        upper_dirs.push(PathBuf::from(next_val(&mut args, "--upper-dir")));
+                    }
                     _ => usage(),
                 }
             }
@@ -172,6 +184,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fs_config.as_deref(),
                 file_contexts.as_deref(),
                 timestamp,
+                &erofs_layers,
+                &upper_dirs,
             )
             .map_err(io_or_msg)?;
         }

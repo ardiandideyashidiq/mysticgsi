@@ -32,6 +32,9 @@ class FuseOverlaySession:
         self.fuse_root = os.path.join(self.images_dir, ".fuse")
         self._mounts: list[str] = []
         self._partition_layers: dict[str, tuple[str, str]] = {}
+        self._partition_images: dict[str, str] = {}
+        self._merged_targets: dict[str, str] = {}
+        self._upper_dirs: list[str] = []
 
     def mount_erofs(self, name: str, image_path: str, mount_dir: str) -> bool:
         """Mounts an EROFS image read-only and layers a writable overlay on mount_dir."""
@@ -76,6 +79,8 @@ class FuseOverlaySession:
             return False
         self._mounts.append(mount_abs)
         self._partition_layers[name] = (upper_dir, ro_dir)
+        self._partition_images[name] = os.path.abspath(image_path)
+        self._upper_dirs.append(upper_dir)
         return True
 
     def has_partition(self, name: str) -> bool:
@@ -129,6 +134,7 @@ class FuseOverlaySession:
             if rc != 0:
                 return False
             self._mounts.append(stage_mount)
+            self._upper_dirs.append(p_upper)
 
             if rel_clean.startswith("system/"):
                 link_path = os.path.join(prep_root, part)
@@ -160,7 +166,21 @@ class FuseOverlaySession:
         if rc != 0:
             return False
         self._mounts.append(sys_abs)
+        self._merged_targets = dict(targets)
+        self._upper_dirs.append(merged_upper)
         return True
+
+    def fast_read_args(self) -> tuple[list[tuple[str, str]], list[str]]:
+        """Returns (erofs_layers, upper_dirs) for direct EROFS reading."""
+        layers: list[tuple[str, str]] = []
+        if "system" in self._partition_images:
+            layers.append(("/", self._partition_images["system"]))
+        for part, rel_dest in self._merged_targets.items():
+            if part in self._partition_images:
+                prefix = "/" + rel_dest.strip("/")
+                layers.append((prefix, self._partition_images[part]))
+        uppers = [d for d in self._upper_dirs if os.path.isdir(d)]
+        return layers, uppers
 
     @staticmethod
     def unmount_path(path: str) -> None:
@@ -177,5 +197,8 @@ class FuseOverlaySession:
             self.unmount_path(path)
         self._mounts.clear()
         self._partition_layers.clear()
+        self._partition_images.clear()
+        self._merged_targets.clear()
+        self._upper_dirs.clear()
         if os.path.exists(self.fuse_root):
             fsops.rmrf(self.fuse_root)

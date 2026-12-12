@@ -397,6 +397,39 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
     ctx.log("Patched miui-services.jar scene prop & backlight scaling")
 
 
+def _patch_miui_framework_haptics(ctx: PatchContext) -> None:
+    # HyperOS VibrateUtils.vibrate() plays multi-pulse waveforms like
+    # [0, 30, 45, 53] on non-LRA devices, feeling like a double buzz on
+    # slow ERM vibrators. Force a single 25ms OneShot instead.
+    sys_ext = ctx.partition_dirs.get("system_ext")
+    if not sys_ext:
+        return
+    jar_path = os.path.join(sys_ext, "framework/miui-framework.jar")
+    if not os.path.isfile(jar_path):
+        return
+    with open(jar_path, "rb") as f:
+        raw = f.read()
+    patched = patch_jar_method_insns(
+        raw,
+        "Lmiui/util/VibrateUtils;",
+        "vibrate",
+        bytes.fromhex("2103121412f50000000016021900"),
+        old_insns=bytes.fromhex("2103121412f533430a0045020002"),
+    )
+    if patched is None:
+        return
+    with open(jar_path, "wb") as f:
+        f.write(patched)
+    fw_dir = os.path.join(ctx.system_root(), "framework")
+    for pattern in (
+        "boot-miui-framework.*",
+        "arm/boot-miui-framework.*",
+        "arm64/boot-miui-framework.*",
+    ):
+        fsops.rmrf(os.path.join(fw_dir, pattern))
+    ctx.log("Patched VibrateUtils.vibrate() to single 25ms OneShot")
+
+
 def _patch_gpu_meminfo_bpf(ctx: PatchContext) -> None:
     # On < 5.4 kernels without BPF gpumem/gpuwork maps, libmeminfo's
     # ReadProcessGpuUsageKb aborts system_server during meminfo/crash
@@ -422,6 +455,214 @@ def _patch_gpu_meminfo_bpf(ctx: PatchContext) -> None:
         )
 
 
+_MIFACE_VENDOR_LIBS = (
+    "libmiface.so",
+    "libFaceUnlock.so",
+    "libanc_face.so",
+    "libanc_facesr.so",
+    "libcamera2ndk_vendor.so",
+    "android.hardware.biometrics.common-V4-ndk.so",
+    "android.hardware.biometrics.face-V4-ndk.so",
+    "android.hardware.keymaster-V4-ndk.so",
+    "android.frameworks.cameraservice.common-V1-ndk.so",
+    "android.frameworks.cameraservice.device-V3-ndk.so",
+    "android.frameworks.cameraservice.service-V3-ndk.so",
+    "android.hardware.camera.common-V1-ndk.so",
+    "android.hardware.camera.device-V2-ndk.so",
+    "android.hardware.camera.metadata-V2-ndk.so",
+    "android.hardware.common-V2-ndk.so",
+    "android.hardware.common.fmq-V1-ndk.so",
+)
+
+_MIFACE_CIL_RULES = (
+    "(typeattributeset data_between_core_and_vendor_violators"
+    " (virtual_face ))\n",
+    "(typeattributeset hal_graphics_allocator_client (virtual_face ))\n",
+    "(allow virtual_face hwservicemanager (binder (call transfer)))\n",
+    "(allow hwservicemanager virtual_face (binder (transfer)))\n",
+    "(allow virtual_face hwservicemanager_prop"
+    " (file (read getattr map open)))\n",
+    "(allow virtual_face cameraserver_service"
+    " (service_manager (find)))\n",
+    "(allow virtual_face fwk_camera_service"
+    " (service_manager (find)))\n",
+    "(allow virtual_face permission_service"
+    " (service_manager (find)))\n",
+    "(allow virtual_face cameraserver (binder (call transfer)))\n",
+    "(allow cameraserver virtual_face (binder (call transfer)))\n",
+    "(allow virtual_face cameraserver (fd (use)))\n",
+    "(allow cameraserver virtual_face (fd (use)))\n",
+    "(allow virtual_face vendor_data_file"
+    " (dir (ioctl read write create getattr setattr lock open"
+    " add_name remove_name search rmdir)))\n",
+    "(allow virtual_face vendor_data_file"
+    " (file (ioctl read write create getattr setattr lock append"
+    " map unlink rename open)))\n",
+    "(allow virtual_face dmabuf_system_heap_device"
+    " (chr_file (ioctl read getattr lock map open watch watch_reads)))\n",
+    "(allow virtual_face gpu_device"
+    " (chr_file (ioctl read write getattr lock map open"
+    " watch watch_reads)))\n",
+    "(allow init vendor_configs_file (file (mounton)))\n",
+)
+
+
+def _append_unique_lines(path: str, lines: tuple[str, ...]) -> int:
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return 0
+    missing = [line for line in lines if line.strip() not in text]
+    if not missing:
+        return 0
+    if text and not text.endswith("\n"):
+        text += "\n"
+    with open(path, "w") as f:
+        f.write(text + "".join(missing))
+    return len(missing)
+
+
+def _prepare_miface_compat(ctx: PatchContext) -> None:
+    # Stage vendor/bin/hw/mifaced and its vendor NDK/algorithm libs
+    # into system/ so targets without a vendor Face HAL can run
+    # android.hardware.biometrics.face.IFace/default in virtual_face.
+    vendor_dir = ctx.partition_dirs.get("vendor")
+    if not vendor_dir:
+        return
+    src_bin = os.path.join(vendor_dir, "bin/hw/mifaced")
+    if not os.path.isfile(src_bin):
+        return
+    sys_root = ctx.system_root()
+    dst_bin = os.path.join(sys_root, "bin/mifaced_spinel")
+    fsops.mkdirp(os.path.dirname(dst_bin))
+    fsops.copy_file(src_bin, dst_bin)
+    os.chmod(dst_bin, 0o755)
+
+    lib_dst_dir = os.path.join(sys_root, "lib64")
+    fsops.mkdirp(lib_dst_dir)
+    staged_libs = 0
+    for lib in _MIFACE_VENDOR_LIBS:
+        src_lib = os.path.join(vendor_dir, "lib64", lib)
+        dst_lib = os.path.join(lib_dst_dir, lib)
+        if os.path.isfile(src_lib) and not os.path.exists(dst_lib):
+            fsops.copy_file(src_lib, dst_lib)
+            staged_libs += 1
+
+    facesr_src = os.path.join(vendor_dir, "etc/camera/facesr")
+    if os.path.isdir(facesr_src):
+        fsops.cp_r(facesr_src, os.path.join(sys_root, "etc/camera/facesr"))
+
+    perm_src = os.path.join(
+        vendor_dir, "etc/permissions/android.hardware.biometrics.face.xml"
+    )
+    if os.path.isfile(perm_src):
+        perm_dst = os.path.join(
+            sys_root, "etc/permissions/android.hardware.biometrics.face.xml"
+        )
+        fsops.mkdirp(os.path.dirname(perm_dst))
+        fsops.copy_file(perm_src, perm_dst)
+
+    vintf_src = os.path.join(vendor_dir, "etc/vintf/manifest/miface.xml")
+    if os.path.isfile(vintf_src):
+        with open(vintf_src) as f:
+            manifest = f.read()
+        manifest = manifest.replace('type="device"', 'type="framework"')
+        vintf_dst = os.path.join(
+            sys_root, "etc/vintf/manifest/manifest_miface.xml"
+        )
+        fsops.mkdirp(os.path.dirname(vintf_dst))
+        with open(vintf_dst, "w") as f:
+            f.write(manifest)
+
+    _append_unique_lines(
+        os.path.join(sys_root, "etc/selinux/plat_file_contexts"),
+        ("/system/bin/mifaced_spinel\tu:object_r:virtual_face_exec:s0\n",),
+    )
+    _append_unique_lines(
+        os.path.join(sys_root, "etc/selinux/plat_sepolicy.cil"),
+        _MIFACE_CIL_RULES,
+    )
+
+    product_dir = ctx.partition_dirs.get("product")
+    if product_dir:
+        df_dir = os.path.join(product_dir, "etc/device_features")
+        spinel_xml = os.path.join(df_dir, "spinel.xml")
+        x670_xml = os.path.join(df_dir, "Infinix-X670.xml")
+        if os.path.isfile(spinel_xml) and not os.path.exists(x670_xml):
+            fsops.copy_file(spinel_xml, x670_xml)
+
+        dc_dir = os.path.join(product_dir, "etc/displayconfig")
+        src_dc = os.path.join(dc_dir, "display_id_4627039422300187648.xml")
+        dst_dc = os.path.join(dc_dir, "display_id_0.xml")
+        if os.path.isfile(src_dc) and not os.path.exists(dst_dc):
+            with open(src_dc) as f:
+                dc_xml = f.read()
+            for old, new in (
+                (
+                    "<value>0.665974850</value>\n"
+                    "            <nits>800.0</nits>",
+                    "<value>0.50</value>\n"
+                    "            <nits>120.0</nits>",
+                ),
+                (
+                    "<value>1.0</value>\n"
+                    "            <nits>3200.0</nits>",
+                    "<value>1.0</value>\n"
+                    "            <nits>400.0</nits>",
+                ),
+                (
+                    '<highBrightnessMode enabled="true">',
+                    '<highBrightnessMode enabled="false">',
+                ),
+                (
+                    "<ambientLightHorizonLong>3000</ambientLightHorizonLong>",
+                    "<ambientLightHorizonLong>1500</ambientLightHorizonLong>\n"
+                    "    <screenBrightnessRampFastDecrease>1.2"
+                    "</screenBrightnessRampFastDecrease>\n"
+                    "    <screenBrightnessRampFastIncrease>1.2"
+                    "</screenBrightnessRampFastIncrease>\n"
+                    "    <screenBrightnessRampSlowDecrease>0.8"
+                    "</screenBrightnessRampSlowDecrease>\n"
+                    "    <screenBrightnessRampSlowIncrease>0.8"
+                    "</screenBrightnessRampSlowIncrease>\n"
+                    "    <brighteningLightDebounceMillis>500"
+                    "</brighteningLightDebounceMillis>\n"
+                    "    <darkeningLightDebounceMillis>1000"
+                    "</darkeningLightDebounceMillis>",
+                ),
+                (
+                    "<ambientLightHorizonShort>1000</ambientLightHorizonShort>",
+                    "<ambientLightHorizonShort>500</ambientLightHorizonShort>",
+                ),
+            ):
+                dc_xml = dc_xml.replace(old, new)
+            with open(dst_dc, "w") as f:
+                f.write(dc_xml)
+
+    vol_src = os.path.join(vendor_dir, "etc/default_volume_tables.xml")
+    if os.path.isfile(vol_src):
+        with open(vol_src) as f:
+            vol_xml = f.read()
+        for old, new in (
+            ("<point>1,-5800</point>", "<point>1,-3000</point>"),
+            ("<point>0,-5800</point>", "<point>0,-3000</point>"),
+            ("<point>20,-4000</point>", "<point>33,-1800</point>"),
+            ("<point>60,-1700</point>", "<point>66,-900</point>"),
+        ):
+            vol_xml = vol_xml.replace(old, new)
+        vol_dst = os.path.join(
+            sys_root, "etc/default_volume_tables_x670.xml"
+        )
+        fsops.mkdirp(os.path.dirname(vol_dst))
+        with open(vol_dst, "w") as f:
+            f.write(vol_xml)
+
+    ctx.log(
+        f"Staged mifaced_spinel wrapper ({staged_libs} vendor libs)"
+    )
+
+
 def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
@@ -435,12 +676,14 @@ def after_rom_patches(ctx: PatchContext) -> None:
     )
     _patch_persistent_data_block(ctx)
     _patch_camera_activity_scene_mode(ctx)
+    _patch_miui_framework_haptics(ctx)
     _patch_gpu_meminfo_bpf(ctx)
     _patch_netd(ctx)
     _drop_hyper_bpfloader_reboot(ctx)
     _disable_boringssl_self_test(ctx)
     _allow_init_mounton_tethering(ctx)
     _label_patched_netbpfload(ctx)
+    _prepare_miface_compat(ctx)
 
 
 def patch_frameworks(ctx: PatchContext) -> None:

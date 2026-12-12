@@ -380,6 +380,7 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
         import zipfile
         import zlib
         from tools.porting.tethering import (
+            patch_dex_method_insns,
             patch_dex_method_return_false,
             patch_jar_method_return_false,
         )
@@ -450,6 +451,16 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
             struct.unpack_from("<I", patched_dex, 8)[0],
             zlib.adler32(patched_dex[12:]) & 0xFFFFFFFF,
         )
+        sub_dex = patch_dex_method_insns(
+            bytes(buf),
+            "LBpfNetMaps;",
+            "isAtLeast25Q2",
+            b"\x12\x00",
+            old_insns=b"\x12\x10",
+        )
+        self.assertIsNotNone(sub_dex)
+        assert sub_dex is not None
+        self.assertEqual(sub_dex[code_off + 16 : code_off + 20], b"\x12\x00\x0f\x00")
 
         jar_in = io.BytesIO()
         with zipfile.ZipFile(jar_in, "w") as zf:
@@ -551,6 +562,148 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
                     b"\x0e\x00",
                 )
             )
+
+    def test_prepare_miface_compat_stages_wrapper_and_sepolicy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = os.path.join(tmp, "system/system")
+            vendor_root = os.path.join(tmp, "vendor")
+            os.makedirs(os.path.join(sys_root, "etc/selinux"))
+            fc_path = os.path.join(sys_root, "etc/selinux/plat_file_contexts")
+            cil_path = os.path.join(sys_root, "etc/selinux/plat_sepolicy.cil")
+            open(fc_path, "w").write("/system/bin/sh\tu:object_r:shell_exec:s0\n")
+            open(cil_path, "w").write("(allow init system_file (file (read)))\n")
+
+            os.makedirs(os.path.join(vendor_root, "bin/hw"))
+            open(os.path.join(vendor_root, "bin/hw/mifaced"), "wb").write(b"ELF")
+            os.makedirs(os.path.join(vendor_root, "lib64"))
+            open(os.path.join(vendor_root, "lib64/libmiface.so"), "wb").write(
+                b"SO"
+            )
+            os.makedirs(os.path.join(vendor_root, "etc/permissions"))
+            open(
+                os.path.join(
+                    vendor_root,
+                    "etc/permissions/android.hardware.biometrics.face.xml",
+                ),
+                "w",
+            ).write("<permissions/>\n")
+            os.makedirs(os.path.join(vendor_root, "etc/vintf/manifest"))
+            open(
+                os.path.join(vendor_root, "etc/vintf/manifest/miface.xml"),
+                "w",
+            ).write('<manifest version="1.0" type="device"/>\n')
+            open(
+                os.path.join(vendor_root, "etc/default_volume_tables.xml"),
+                "w",
+            ).write("<point>1,-5800</point><point>20,-4000</point>\n")
+
+            product_root = os.path.join(tmp, "product")
+            os.makedirs(os.path.join(product_root, "etc/device_features"))
+            open(
+                os.path.join(product_root, "etc/device_features/spinel.xml"),
+                "w",
+            ).write("<features/>\n")
+            os.makedirs(os.path.join(product_root, "etc/displayconfig"))
+            open(
+                os.path.join(
+                    product_root,
+                    "etc/displayconfig/display_id_4627039422300187648.xml",
+                ),
+                "w",
+            ).write(
+                "<value>1.0</value>\n            <nits>3200.0</nits>\n"
+                "<ambientLightHorizonLong>3000</ambientLightHorizonLong>\n"
+            )
+
+            ctx = FakeContext(sys_root)
+            ctx.partition_dirs["vendor"] = vendor_root
+            ctx.partition_dirs["product"] = product_root
+            xiaomi._prepare_miface_compat(ctx)
+            # Idempotent on repeat calls
+            xiaomi._prepare_miface_compat(ctx)
+
+            self.assertTrue(
+                os.path.isfile(os.path.join(sys_root, "bin/mifaced_spinel"))
+            )
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(sys_root, "lib64/libmiface.so")
+                )
+            )
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(
+                        sys_root,
+                        "etc/permissions/android.hardware.biometrics.face.xml",
+                    )
+                )
+            )
+            with open(
+                os.path.join(
+                    sys_root, "etc/vintf/manifest/manifest_miface.xml"
+                )
+            ) as f:
+                self.assertIn('type="framework"', f.read())
+            with open(fc_path) as f:
+                fc = f.read()
+            self.assertEqual(fc.count("mifaced_spinel"), 1)
+            self.assertIn("u:object_r:virtual_face_exec:s0", fc)
+            with open(cil_path) as f:
+                cil = f.read()
+            self.assertEqual(
+                cil.count("data_between_core_and_vendor_violators"), 1
+            )
+            self.assertIn("fwk_camera_service", cil)
+            self.assertIn("hal_graphics_allocator_client", cil)
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(
+                        product_root, "etc/device_features/Infinix-X670.xml"
+                    )
+                )
+            )
+            with open(
+                os.path.join(
+                    product_root, "etc/displayconfig/display_id_0.xml"
+                )
+            ) as f:
+                dc = f.read()
+            self.assertIn("<nits>400.0</nits>", dc)
+            self.assertIn("brighteningLightDebounceMillis", dc)
+            with open(
+                os.path.join(sys_root, "etc/default_volume_tables_x670.xml")
+            ) as f:
+                self.assertIn("<point>1,-3000</point>", f.read())
+
+    def test_spinel_x670_rc_starts_miface_spinel(self):
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
+        )
+        rc_path = os.path.join(
+            repo_root,
+            "patches/36/hyperos/system/etc/init/init.spinel_x670.rc",
+        )
+        with open(rc_path) as f:
+            rc = f.read()
+        self.assertIn("mkdir /data/vendor/face 0775 system system", rc)
+        self.assertIn("start miface_spinel", rc)
+        self.assertIn("service miface_spinel /system/bin/mifaced_spinel", rc)
+        self.assertIn("setprop qemu.sf.lcd_density 460", rc)
+        self.assertIn("setprop debug.sf.late.sf.duration 16600000", rc)
+        self.assertIn("setprop debug.sf.hwc.min.duration 10000000", rc)
+        self.assertIn("echo cc1 > /proc/gesture_function", rc)
+        kl_path = os.path.join(
+            repo_root,
+            "patches/36/hyperos/system/usr/keylayout/tran-keys.kl",
+        )
+        with open(kl_path) as f:
+            self.assertIn("key 198   WAKEUP", f.read())
+        tpd_kl_path = os.path.join(
+            repo_root,
+            "patches/36/hyperos/system/usr/keylayout/mtk-tpd.kl",
+        )
+        with open(tpd_kl_path) as f:
+            self.assertIn("key 183   WAKEUP", f.read())
 
 
 if __name__ == "__main__":

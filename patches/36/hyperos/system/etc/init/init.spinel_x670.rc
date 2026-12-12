@@ -15,11 +15,8 @@ on early-init && property:ro.product.vendor.device=spinel
 
 on early-init && property:ro.product.vendor.device=Infinix-X670
     write /dev/kmsg "DIAG early-init"
-    # Tune SurfaceFlinger early phase durations to 60 Hz (16.6ms) budget.
-    setprop debug.sf.early.app.duration 16600000
-    setprop debug.sf.early.sf.duration 16600000
-    setprop debug.sf.earlyGl.app.duration 16600000
-    setprop debug.sf.earlyGl.sf.duration 16600000
+    # Override vendor ro.sf.lcd_density=480 for the 1080x2400 X670 panel.
+    setprop qemu.sf.lcd_density 460
 
 on init && property:ro.product.vendor.device=spinel
     write /dev/kmsg "DIAG init"
@@ -38,6 +35,9 @@ on property:sys.boot_completed=1 && property:ro.product.vendor.device=spinel
 
 on property:sys.boot_completed=1 && property:ro.product.vendor.device=Infinix-X670
     write /dev/kmsg "DIAG boot-completed"
+    # init lacks SELinux write access to vendor proc_gesture_function,
+    # whereas vendor_sepolicy explicitly allows shell.
+    exec_background u:r:shell:s0 shell shell -- /system/bin/sh -c "echo cc1 > /proc/gesture_function"
 
 # Diagnostic: bring up adbd and mirror logcat into the kernel log at
 # post-fs, before the synchronous post-fs-data actions (vold checkpoint,
@@ -51,6 +51,15 @@ on post-fs && property:ro.product.vendor.device=spinel
 
 on post-fs && property:ro.product.vendor.device=Infinix-X670
     write /dev/kmsg "DIAG post-fs"
+    # Override /vendor/build.prop 27.6ms/23ms SF phase durations after
+    # vendor props load and before surfaceflinger starts.
+    setprop debug.sf.late.app.duration 16600000
+    setprop debug.sf.late.sf.duration 16600000
+    setprop debug.sf.early.app.duration 16600000
+    setprop debug.sf.early.sf.duration 16600000
+    setprop debug.sf.earlyGl.app.duration 16600000
+    setprop debug.sf.earlyGl.sf.duration 16600000
+    setprop debug.sf.hwc.min.duration 10000000
     setprop sys.usb.config adb
     start adbd
     start diag_kmsg
@@ -79,4 +88,13 @@ on post-fs-data && property:ro.product.vendor.device=Infinix-X670
     mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
     mount none /system/framework/service-connectivity_spinel.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind
+    mount none /system/etc/default_volume_tables_x670.xml /vendor/etc/default_volume_tables.xml bind
+    mkdir /data/vendor/face 0775 system system
+    start miface_spinel
     stop connsyslogger
+
+service miface_spinel /system/bin/mifaced_spinel
+    class late_start
+    user system
+    group system camera
+    disabled

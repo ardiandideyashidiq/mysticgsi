@@ -151,8 +151,9 @@ def patch_dex_method_insns(
     class_desc: str,
     method_name: str,
     new_insns: bytes,
+    old_insns: bytes | None = None,
 ) -> bytes | None:
-    """Overwrite the start of a DEX method's bytecode and update checksums."""
+    """Replace method bytecode (or a unique sub-sequence) and fix checksums."""
     if (
         len(dex_bytes) < 112
         or dex_bytes[:4] != b"dex\n"
@@ -197,13 +198,24 @@ def patch_dex_method_insns(
             if code_off == 0:
                 return None
             insns_size = struct.unpack_from("<I", dex_bytes, code_off + 12)[0]
-            if insns_size * 2 < len(new_insns):
-                return None
-            out = bytearray(dex_bytes)
             end = code_off + 16 + insns_size * 2
-            out[code_off + 16 : end] = new_insns + b"\x00" * (
-                insns_size * 2 - len(new_insns)
-            )
+            out = bytearray(dex_bytes)
+            if old_insns is not None:
+                if len(old_insns) != len(new_insns):
+                    return None
+                body = bytes(out[code_off + 16 : end])
+                if body.count(old_insns) != 1:
+                    continue
+                rel = body.index(old_insns)
+                out[code_off + 16 + rel : code_off + 16 + rel + len(new_insns)] = (
+                    new_insns
+                )
+            else:
+                if insns_size * 2 < len(new_insns):
+                    return None
+                out[code_off + 16 : end] = new_insns + b"\x00" * (
+                    insns_size * 2 - len(new_insns)
+                )
             out[12:32] = hashlib.sha1(out[32:]).digest()
             struct.pack_into(
                 "<I", out, 8, zlib.adler32(out[12:]) & 0xFFFFFFFF
@@ -226,6 +238,7 @@ def patch_jar_method_insns(
     class_desc: str,
     method_name: str,
     new_insns: bytes,
+    old_insns: bytes | None = None,
 ) -> bytes | None:
     """Patch classes*.dex inside a JAR at class_desc->method_name."""
     src_buf = io.BytesIO(jar_bytes)
@@ -242,7 +255,7 @@ def patch_jar_method_insns(
                 and info.filename.endswith(".dex")
             ):
                 cand = patch_dex_method_insns(
-                    data, class_desc, method_name, new_insns
+                    data, class_desc, method_name, new_insns, old_insns
                 )
                 if cand is not None:
                     data = cand

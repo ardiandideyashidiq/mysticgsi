@@ -84,6 +84,35 @@ def _adb_cmd(adb: str, serial: str | None, *args: str) -> list[str]:
     return cmd
 
 
+def detect_adb_root(
+    adb: str, serial: str | None, run: Runner
+) -> str:
+    """Return 'direct', 'su', or 'none' for ADB shell root capability."""
+    rc, out, _ = run(_adb_cmd(adb, serial, "shell", "id", "-u"))
+    if rc == 0 and out.strip() == "0":
+        return "direct"
+    rc_su, out_su, _ = run(
+        _adb_cmd(adb, serial, "shell", "su -c 'id -u'")
+    )
+    if rc_su == 0 and out_su.strip().splitlines()[-1:] == ["0"]:
+        return "su"
+    return "none"
+
+
+def run_adb_shell(
+    adb: str,
+    serial: str | None,
+    command: str,
+    run: Runner,
+    root_mode: str = "none",
+) -> tuple[int, str, str]:
+    """Run a shell command on device, wrapping with `su -c` if available."""
+    if root_mode == "su":
+        quoted = command.replace("'", "'\"'\"'")
+        return run(_adb_cmd(adb, serial, "shell", f"su -c '{quoted}'"))
+    return run(_adb_cmd(adb, serial, "shell", command))
+
+
 def collect_device_status(
     serial: str | None = None,
     runner: Runner | None = None,
@@ -147,13 +176,27 @@ def collect_device_status(
         return result
 
     t_serial = target["serial"]
+    root_mode = detect_adb_root(adb, t_serial, run)
+    result["root_mode"] = root_mode
     for prop in BOOT_PROPS:
-        rc, out, _ = run(_adb_cmd(adb, t_serial, "shell", "getprop", prop))
+        if prop == "bpf.progs_loaded" and root_mode == "su":
+            rc, out, _ = run_adb_shell(
+                adb, t_serial, f"getprop {prop}", run, root_mode
+            )
+        else:
+            rc, out, _ = run(
+                _adb_cmd(adb, t_serial, "shell", "getprop", prop)
+            )
         result["props"][prop] = out.strip() if rc == 0 else ""
 
-    rc_svc, out_svc, err_svc = run(
-        _adb_cmd(adb, t_serial, "shell", "service", "check", "netd")
-    )
+    if root_mode == "su":
+        rc_svc, out_svc, err_svc = run_adb_shell(
+            adb, t_serial, "service check netd", run, root_mode
+        )
+    else:
+        rc_svc, out_svc, err_svc = run(
+            _adb_cmd(adb, t_serial, "shell", "service", "check", "netd")
+        )
     result["service_netd"] = (out_svc or err_svc).strip()
 
     for proc in KEY_PROCS:
@@ -178,7 +221,9 @@ def _add_triage_warnings(result: dict) -> None:
     netd_svc = props.get("init.svc.netd", "")
     if netd_svc and netd_svc != "running":
         warnings.append(f"init.svc.netd is '{netd_svc}'")
-    if "not found" in result.get("service_netd", ""):
+    if "not found" in result.get("service_netd", "") and not (
+        netd_svc == "running" and pids.get("netd")
+    ):
         warnings.append("binder service 'netd' not found")
     if not pids.get("system_server"):
         warnings.append("system_server has no PID")

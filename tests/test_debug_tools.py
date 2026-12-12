@@ -540,3 +540,108 @@ class HexPatchTests(unittest.TestCase):
 
         len_rep = verify_patch_pairs(data, [("00008052", "1f2003d5c0035fd6")])
         self.assertFalse(len_rep["ok"])
+
+
+class DsrAndSuFallbackTests(unittest.TestCase):
+    def test_status_uses_su_for_bpf_and_netd(self):
+        from tools.debug.adb_triage import collect_device_status
+
+        def runner(cmd):
+            joined = " ".join(cmd)
+            if "devices" in joined:
+                return 0, "List of devices attached\nABC\tdevice\n", ""
+            if "su -c id -u" in joined or "su -c 'id -u'" in joined:
+                return 0, "0\n", ""
+            if "id -u" in joined:
+                return 0, "2000\n", ""
+            if "su -c 'getprop bpf.progs_loaded'" in joined:
+                return 0, "1\n", ""
+            if "su -c 'service check netd'" in joined:
+                return 0, "Service netd: found\n", ""
+            if "getprop sys.boot_completed" in joined:
+                return 0, "1\n", ""
+            if "pidof" in joined:
+                return 0, "100\n", ""
+            return 0, "", ""
+
+        st = collect_device_status(runner=runner, adb_path="adb")
+        self.assertEqual(st["root_mode"], "su")
+        self.assertEqual(st["props"]["bpf.progs_loaded"], "1")
+        self.assertEqual(st["service_netd"], "Service netd: found")
+        self.assertEqual(st["warnings"], [])
+
+    def test_run_dsr_checks_passing_and_formatting(self):
+        from tools.debug.dsr import format_dsr_report, run_dsr_checks
+
+        def runner(cmd):
+            joined = " ".join(cmd)
+            if "devices" in joined:
+                return 0, "List of devices attached\nABC\tdevice\n", ""
+            if "su -c id -u" in joined or "su -c 'id -u'" in joined:
+                return 0, "0\n", ""
+            if "id -u" in joined:
+                return 0, "2000\n", ""
+            if "getprop" in joined:
+                return (
+                    0,
+                    "[ro.product.model]: [X670]\n"
+                    "[ro.product.device]: [Infinix-X670]\n"
+                    "[ro.build.version.release]: [16]\n"
+                    "[ro.build.version.sdk]: [36]\n"
+                    "[sys.boot_completed]: [1]\n"
+                    "[ro.crypto.state]: [encrypted]\n"
+                    "[ro.crypto.type]: [file]\n"
+                    "[gsm.sim.state]: [LOADED,LOADED]\n",
+                    "",
+                )
+            if "ps -A" in joined:
+                return (
+                    0,
+                    "keystore2\nkeymint\ngatekeeper\nsurfaceflinger\n"
+                    "composer3\naudioserver\nandroid.hardware.audio\n"
+                    "android.hardware.wifi\nwpa_supplicant\n",
+                    "",
+                )
+            if "getenforce" in joined:
+                return 0, "Enforcing\n", ""
+            if "dmesg" in joined:
+                return 0, "0\n", ""
+            if "logcat -b crash" in joined:
+                return 0, "", ""
+            if "dumpsys display" in joined:
+                return 0, "  real 1080 x 2400\n", ""
+            if "lcd-backlight" in joined:
+                return 0, "128\n255\n", ""
+            if "media.audio_flinger" in joined:
+                return 0, "Output thread 0x1\n", ""
+            if "wlan0" in joined:
+                return 0, "2: wlan0: <UP>\n", ""
+            if "bluetooth_manager" in joined:
+                return 0, "State: ON\n", ""
+            if "dumpsys location" in joined:
+                return 0, "gps provider: enabled\n", ""
+            if "media.camera" in joined:
+                return 0, "Number of camera devices: 2\n", ""
+            if "fingerprint" in joined:
+                return 0, "Dumping for sensorId: 0\n", ""
+            if "sensorservice" in joined:
+                return (
+                    0,
+                    "Accelerometer\nLight\nProximity\nGyroscope\n",
+                    "",
+                )
+            if "gfxinfo" in joined:
+                return (
+                    0,
+                    "Total frames rendered: 100\n"
+                    "Janky frames: 1 (1.00%)\n",
+                    "",
+                )
+            return 0, "", ""
+
+        rep = run_dsr_checks(runner=runner, adb_path="adb")
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["counts"]["FAIL"], 0)
+        text = format_dsr_report(rep)
+        self.assertIn("Summary:", text)
+        self.assertIn("PASS", text)

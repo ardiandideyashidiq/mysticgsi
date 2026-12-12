@@ -7,6 +7,7 @@ import sys
 
 from .adb_triage import collect_device_status, format_device_status
 from .disasm import disassemble_around
+from .dsr import format_dsr_report, run_dsr_checks
 from .extract import extract_target, list_apex_contents
 from .hexpatch import (
     check_aarch64_hex,
@@ -29,6 +30,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
     else:
         print(format_device_status(status))
     return 0 if not status.get("warnings") else 1
+
+
+def _cmd_dsr(args: argparse.Namespace) -> int:
+    report = run_dsr_checks(serial=args.serial, launcher_pkg=args.pkg)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_dsr_report(report))
+    return 0 if report.get("ok") else 1
 
 
 def _cmd_logcat(args: argparse.Namespace) -> int:
@@ -290,6 +300,18 @@ def register_debug_subcommands(parser: argparse.ArgumentParser) -> None:
     st.add_argument("-s", "--serial", help="ADB device serial")
     st.add_argument("--json", action="store_true", help="emit JSON")
     st.set_defaults(func=_cmd_status)
+
+    ds = sub.add_parser(
+        "dsr", help="run distilled DSR hardware/subsystem bringup checks"
+    )
+    ds.add_argument("-s", "--serial", help="ADB device serial")
+    ds.add_argument(
+        "--pkg",
+        default="com.miui.home",
+        help="launcher package for gfxinfo smoothness check",
+    )
+    ds.add_argument("--json", action="store_true", help="emit JSON")
+    ds.set_defaults(func=_cmd_dsr)
 
     lc = sub.add_parser(
         "logcat", help="summarize logcat crashes, loops, BPF, and AVC denials"

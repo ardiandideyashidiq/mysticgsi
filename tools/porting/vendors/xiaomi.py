@@ -375,6 +375,15 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
                 "0f00"      # return v0
             ),
         ),
+        # Non-Xiaomi vendors do not set persist.vendor.sys.fp.vendor,
+        # causing FingerprintServiceStubImpl.isFpHardwareDetected() to
+        # return false even when FingerprintProvider/defaultHIDL is up.
+        (
+            "Lcom/android/server/biometrics/sensors/fingerprint/"
+            "FingerprintServiceStubImpl;",
+            "isFpHardwareDetected",
+            b"\x12\x10\x0f\x00",
+        ),
     ):
         cand = patch_jar_method_insns(patched, cls_desc, method, insns)
         if cand is not None:

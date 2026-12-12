@@ -39,8 +39,8 @@ uv run mysticgsi build <name> <firmware|URL> \
     [--format lz4|lz4hc|lzma] [--compress] [--no-merge] [--no-debloat] \
     [--avb-key key.pem] [--adb-pubkey k.pub | --adb-insecure] \
     [--log-level LEVEL] [--log-file PATH]
-uv run mysticgsi rebuild <name>  # re-images edited tmp/<name>/images
-uv run mysticgsi repatch <name>  # re-patches from retained raw imgs in tmp/<name>/images (no firmware extraction)
+uv run mysticgsi rebuild <name> [--format lz4|lz4hc|lzma]  # re-images edited tmp/<name>/images
+uv run mysticgsi repatch <name> [--format lz4|lz4hc|lzma]  # re-unpacks retained raw imgs & re-patches (no firmware extraction)
 uv run mysticgsi list            # reads tmp/gsilist.json
 uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
 ```
@@ -104,6 +104,22 @@ uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
   LZ4DIFF are unsupported.
 - Windows/F2FS: working dir must be a case-sensitive NTFS dir
   (`tools/host/env.py` enables it; needs current Python + permissions).
+
+## Debugging & iteration guardrails
+
+- **Never suggest decrypting `/data` or pulling `/data/boot_lc_main.txt` on an
+  early-boot hang/bootloop**: `/data` cannot be decrypted until the GSI boots
+  far enough to reach `vold`/userspace.
+- **Verify `pstore` (`console-ramoops-0` / `pmsg-ramoops-0`) origin first**:
+  check for `u:r:recovery:s0` vs `init` second-stage/PID 1 markers and
+  ring-buffer wrap timestamps before diagnosing; sitting in recovery
+  overwrites `pstore`.
+- **Check USB enumeration (`lsusb` / `adb devices`) before blaming ADB auth**:
+  if no USB device enumerates, the hang is pre-`adbd` (`--adb-insecure` won't
+  help).
+- **Fastboot iteration**: omit `--compress` when flashing `.img` directly
+  (note `repatch` leaves stale `.zip`s in `out/<name>/`). Only run
+  `build`/`repatch`/`rebuild` when asked—do not trigger builds unprompted.
 
 ## Contribution conventions (CONTRIBUTING.md)
 

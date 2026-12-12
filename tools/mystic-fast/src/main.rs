@@ -1,12 +1,29 @@
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  mystic-fast cp-r [--no-clobber] SRC DST\n  mystic-fast rmrf PATH..."
+        "usage:\n  \
+         mystic-fast cp-r [--no-clobber] SRC DST\n  \
+         mystic-fast rmrf PATH...\n  \
+         mystic-fast add-hashtree-footer --image IMG --partition_name PART --algorithm ALG --key PEM\n  \
+         mystic-fast verify-image --image IMG [--key PEM]"
     );
     process::exit(2);
+}
+
+fn next_val<I>(args: &mut I, flag: &str) -> String
+where
+    I: Iterator<Item = std::ffi::OsString>,
+{
+    args.next()
+        .unwrap_or_else(|| {
+            eprintln!("missing value for {flag}");
+            process::exit(2);
+        })
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -45,10 +62,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 mystic_fast::fsops::rmrf(Path::new(&p))?;
             }
         }
+        "add-hashtree-footer" => {
+            let mut image: Option<PathBuf> = None;
+            let mut partition_name = String::from("system");
+            let mut algorithm = String::from("SHA256_RSA2048");
+            let mut key: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--partition_name" => {
+                        partition_name = next_val(&mut args, "--partition_name");
+                    }
+                    "--algorithm" => algorithm = next_val(&mut args, "--algorithm"),
+                    "--key" => key = Some(PathBuf::from(next_val(&mut args, "--key"))),
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(key)) = (image, key) else {
+                usage();
+            };
+            mystic_fast::avb::add_hashtree_footer(&image, &partition_name, &algorithm, &key)
+                .map_err(io_or_msg)?;
+        }
+        "verify-image" => {
+            let mut image: Option<PathBuf> = None;
+            let mut key: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--key" => key = Some(PathBuf::from(next_val(&mut args, "--key"))),
+                    _ => usage(),
+                }
+            }
+            let Some(image) = image else {
+                usage();
+            };
+            mystic_fast::avb::verify_image(&image, key.as_deref()).map_err(io_or_msg)?;
+        }
         _ => usage(),
     }
 
     Ok(())
+}
+
+fn io_or_msg(msg: String) -> Box<dyn std::error::Error> {
+    msg.into()
 }
 
 fn main() {

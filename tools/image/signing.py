@@ -50,37 +50,65 @@ def sign_system_image(
         return 1
     label = "custom AVB key" if key_path else "AOSP AVB test key"
     log(f"Signing {partition_name} image with {label} ({algorithm})")
-    command = [sys.executable, AVBTOOL]
-    rc = fsops.run(
-        command
-        + [
-            "add_hashtree_footer",
-            "--image",
-            image,
-            "--partition_name",
-            partition_name,
-            "--partition_size",
-            "0",
-            "--algorithm",
-            algorithm,
-            "--key",
-            key,
-            "--hash_algorithm",
-            "sha256",
-            "--do_not_generate_fec",
-        ]
-    )
-    if rc == 0:
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
         rc = fsops.run(
-            command
-            + [
-                "verify_image",
+            [
+                fast_helper,
+                "add-hashtree-footer",
                 "--image",
                 image,
+                "--partition_name",
+                partition_name,
+                "--algorithm",
+                algorithm,
                 "--key",
                 key,
             ]
         )
+        if rc == 0:
+            rc = fsops.run(
+                [
+                    fast_helper,
+                    "verify-image",
+                    "--image",
+                    image,
+                    "--key",
+                    key,
+                ]
+            )
+    else:
+        command = [sys.executable, AVBTOOL]
+        rc = fsops.run(
+            command
+            + [
+                "add_hashtree_footer",
+                "--image",
+                image,
+                "--partition_name",
+                partition_name,
+                "--partition_size",
+                "0",
+                "--algorithm",
+                algorithm,
+                "--key",
+                key,
+                "--hash_algorithm",
+                "sha256",
+                "--do_not_generate_fec",
+            ]
+        )
+        if rc == 0:
+            rc = fsops.run(
+                command
+                + [
+                    "verify_image",
+                    "--image",
+                    image,
+                    "--key",
+                    key,
+                ]
+            )
     if rc != 0:
         log(f"AVB signing or verification failed ({rc})")
     return rc

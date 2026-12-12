@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import cli
 import make
@@ -119,6 +120,7 @@ class AppendListTests(unittest.TestCase):
         porter.debloat = False
         porter.adb_insecure = True
         porter.adb_pubkey_path = "/tmp/k.pub"
+        porter.erofs_format = "lz4hc"
         with tempfile.TemporaryDirectory() as tmp:
             gslist = os.path.join(tmp, "gsilist.json")
             original = cli.GSILIST
@@ -132,6 +134,22 @@ class AppendListTests(unittest.TestCase):
         self.assertFalse(entry["debloat"])
         self.assertTrue(entry["adb_insecure"])
         self.assertEqual(entry["adb_pubkey_path"], "/tmp/k.pub")
+        self.assertEqual(entry["format"], "lz4hc")
+
+
+class EffectiveErofsFormatTests(unittest.TestCase):
+    def test_explicit_format_wins_over_recorded(self):
+        args = SimpleNamespace(format="lz4hc")
+        entry = {"format": "lz4"}
+        self.assertEqual(cli._effective_erofs_format(args, entry), "lz4hc")
+
+    def test_recorded_format_used_without_explicit_flag(self):
+        args = SimpleNamespace(format=None)
+        entry = {"format": "lz4"}
+        self.assertEqual(cli._effective_erofs_format(args, entry), "lz4")
+
+    def test_missing_args_attribute_falls_back(self):
+        self.assertIsNone(cli._effective_erofs_format(SimpleNamespace(), {}))
 
 
 if __name__ == "__main__":

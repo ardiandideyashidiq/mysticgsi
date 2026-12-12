@@ -230,6 +230,11 @@ def erofs_tools(erofs_format):
     return ("mkfs.erofs",) if erofs_format else ()
 
 
+def _effective_erofs_format(args, entry):
+    # An explicit --format wins over the recorded build's format.
+    return getattr(args, "format", None) or entry.get("format")
+
+
 def cmd_build(args):
     try:
         tools.check_environment(erofs_tools(args.format))
@@ -305,8 +310,9 @@ def cmd_rebuild(args):
     if entry is None:
         logger.error("no build named {!r} in {}", args.name, GSILIST)
         return 1
+    erofs_format = _effective_erofs_format(args, entry)
     try:
-        tools.check_environment(erofs_tools(entry.get("format")))
+        tools.check_environment(erofs_tools(erofs_format))
     except (RuntimeError, OSError) as e:
         logger.error("{}", e)
         return 1
@@ -314,7 +320,7 @@ def cmd_rebuild(args):
     wt = make.RomPorter(entry["rom_name"], entry.get("variant_tag", ""))
     wt.avb_key = args.avb_key
     wt.no_merge = entry.get("no_merge", False)
-    wt.erofs_format = entry.get("format")
+    wt.erofs_format = erofs_format
     wt.image_partitions = entry.get("image_partitions", ["system"])
     wt.logger = ConsoleLogger()
     with buildlock.hold(on_busy=wait_for_lock):
@@ -326,6 +332,7 @@ def cmd_rebuild(args):
             logger.error("compression failed")
             return 1
         entry["output"] = make.replace_image_size(entry["output"], system_size)
+        entry["format"] = wt.erofs_format
         entry["output_images"] = wt.output_images
         write_list(entries)
 
@@ -349,8 +356,9 @@ def cmd_repatch(args):
     if entry is None:
         logger.error("no build named {!r} in {}", args.name, GSILIST)
         return 1
+    erofs_format = _effective_erofs_format(args, entry)
     try:
-        tools.check_environment(erofs_tools(entry.get("format")))
+        tools.check_environment(erofs_tools(erofs_format))
     except (RuntimeError, OSError) as e:
         logger.error("{}", e)
         return 1
@@ -359,7 +367,7 @@ def cmd_repatch(args):
     wt.rom_type = entry.get("rom_type", "auto")
     wt.override_rom_type = entry.get("override_rom_type", "default")
     wt.no_merge = entry.get("no_merge", False)
-    wt.erofs_format = entry.get("format")
+    wt.erofs_format = erofs_format
     wt.debloat = entry.get("debloat", True) and not args.no_debloat
     wt.image_partitions = entry.get("image_partitions", ["system"])
     wt.avb_key = args.avb_key
@@ -404,6 +412,7 @@ def cmd_repatch(args):
         entry["debloat"] = wt.debloat
         entry["adb_insecure"] = wt.adb_insecure
         entry["adb_pubkey_path"] = wt.adb_pubkey_path
+        entry["format"] = wt.erofs_format
         entry["image_partitions"] = wt.image_partitions
         entry["output_images"] = wt.output_images
         write_list(entries)
@@ -575,6 +584,12 @@ def main():
     rebuild.add_argument(
         "--compress", action="store_true", help="also produce a .zip"
     )
+    rebuild.add_argument(
+        "--format",
+        choices=tools.EROFS_COMPRESSORS,
+        help="build EROFS compressed with this instead of the recorded "
+        "build's format",
+    )
     rebuild.set_defaults(func=cmd_rebuild)
 
     repatch = sub.add_parser(
@@ -592,6 +607,12 @@ def main():
         action="store_true",
         help="keep the apps the ROM's patch set would remove "
         "(overrides the recorded build flag)",
+    )
+    repatch.add_argument(
+        "--format",
+        choices=tools.EROFS_COMPRESSORS,
+        help="build EROFS compressed with this instead of the recorded "
+        "build's format",
     )
     repatch_adb = repatch.add_mutually_exclusive_group()
     repatch_adb.add_argument(

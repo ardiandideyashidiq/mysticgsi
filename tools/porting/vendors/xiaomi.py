@@ -2,10 +2,12 @@ import os
 
 import fsops
 
+from ..binary import patch_elf_symbol
 from ..context import PatchContext
 from ..framework import edit_framework
 from ..tethering import (
     apply_bpf_patches,
+    patch_jar_method_insns,
     prepare_tethering_bpf_compat,
     prepare_tethering_jar_compat,
 )
@@ -296,6 +298,103 @@ def _label_patched_netbpfload(ctx: PatchContext) -> None:
     ctx.log("Labelled netbpfload_spinel as bpfloader_exec")
 
 
+def _patch_persistent_data_block(ctx: PatchContext) -> None:
+    # Some targets (e.g. Infinix-X670) fail to format/read ro.frp.pst
+    # with ENOSPC, leaving mInitDoneSignal unset and crashing
+    # system_server at BootPhase 500. Make waitForInitDoneSignal() a
+    # no-op return-void in services.jar so boot proceeds.
+    fw_dir = os.path.join(ctx.system_root(), "framework")
+    jar_path = os.path.join(fw_dir, "services.jar")
+    if not os.path.isfile(jar_path):
+        return
+    with open(jar_path, "rb") as f:
+        raw = f.read()
+    patched = patch_jar_method_insns(
+        raw,
+        "Lcom/android/server/pdb/PersistentDataBlockService;",
+        "waitForInitDoneSignal",
+        b"\x0e\x00",
+    )
+    if patched is None:
+        return
+    with open(jar_path, "wb") as f:
+        f.write(patched)
+    fsops.rmrf(os.path.join(fw_dir, "oat", "arm64", "services.*"))
+    ctx.log("Patched PersistentDataBlockService.waitForInitDoneSignal()")
+
+
+def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
+    # CameraActivitySceneMode.decideActivitySceneMode() calls
+    # SystemProperties.set("persist.vendor.camera.3rdhighResolutionBlob.scenes",
+    # "false"), which is denied on non-Xiaomi vendors and crashes
+    # system_server on CameraOpt_Dispatcher.
+    sys_ext = ctx.partition_dirs.get("system_ext")
+    if not sys_ext:
+        return
+    fw_dir = os.path.join(sys_ext, "framework")
+    jar_path = os.path.join(fw_dir, "miui-services.jar")
+    if not os.path.isfile(jar_path):
+        return
+    with open(jar_path, "rb") as f:
+        patched = f.read()
+    changed = False
+    for cls_desc, method, insns in (
+        (
+            "Lcom/android/server/camera/CameraActivitySceneMode;",
+            "decideActivitySceneMode",
+            b"\x0e\x00",
+        ),
+        (
+            "Lcom/android/server/camera/CameraActivitySceneMode;",
+            "initSystemBooted",
+            b"\x0e\x00",
+        ),
+        # spinel has BACKLIGHT_BIT=14 (0..16383), which dims 8-bit
+        # (0..255) target panels to ~25%. Returning -1 makes
+        # LightsService fall back to standard 8-bit 0xFFRRGGBB.
+        (
+            "Lcom/android/server/lights/LightsManagerImpl;",
+            "brightnessToColor",
+            b"\x12\xf0\x0f\x00",
+        ),
+    ):
+        cand = patch_jar_method_insns(patched, cls_desc, method, insns)
+        if cand is not None:
+            patched = cand
+            changed = True
+    if not changed:
+        return
+    with open(jar_path, "wb") as f:
+        f.write(patched)
+    fsops.rmrf(os.path.join(fw_dir, "oat", "arm64", "miui-services.*"))
+    ctx.log("Patched miui-services.jar scene prop & backlight scaling")
+
+
+def _patch_gpu_meminfo_bpf(ctx: PatchContext) -> None:
+    # On < 5.4 kernels without BPF gpumem/gpuwork maps, libmeminfo's
+    # ReadProcessGpuUsageKb aborts system_server during meminfo/crash
+    # dumps and libgpuwork's GpuWork::initialize aborts gpuservice.
+    lib64 = os.path.join(ctx.system_root(), "lib64")
+    meminfo = os.path.join(lib64, "libmeminfo.so")
+    if os.path.isfile(meminfo):
+        for sym in (
+            "_ZN7android7meminfo21ReadProcessGpuUsageKbEjjPm",
+            "_ZN7android7meminfo19ReadGpuTotalUsageKbEPm",
+            "_ZN7android7meminfo20ReadPerProcessGpuMemEPNSt3__113unordered_map"
+            "IjmNS1_4hashIjEENS1_8equal_toIjEENS1_9allocatorINS1_4pair"
+            "IKjmEEEEEE",
+        ):
+            patch_elf_symbol(ctx, meminfo, sym, "00008052c0035fd6")
+    gpuwork = os.path.join(lib64, "libgpuwork.so")
+    if os.path.isfile(gpuwork):
+        patch_elf_symbol(
+            ctx,
+            gpuwork,
+            "_ZN7android7gpuwork7GpuWork10initializeEv",
+            "00008052c0035fd6",
+        )
+
+
 def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
@@ -307,6 +406,9 @@ def after_rom_patches(ctx: PatchContext) -> None:
         "Landroid/net/connectivity/com/android/server/BpfNetMaps;",
         "isAtLeast25Q2",
     )
+    _patch_persistent_data_block(ctx)
+    _patch_camera_activity_scene_mode(ctx)
+    _patch_gpu_meminfo_bpf(ctx)
     _patch_netd(ctx)
     _drop_hyper_bpfloader_reboot(ctx)
     _disable_boringssl_self_test(ctx)

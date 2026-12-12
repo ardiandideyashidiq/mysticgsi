@@ -146,11 +146,18 @@ def _dex_string(buf: bytes, string_ids_off: int, idx: int) -> str:
     return buf[pos:end].decode("utf-8", "replace")
 
 
-def patch_dex_method_return_false(
-    dex_bytes: bytes, class_desc: str, method_name: str
+def patch_dex_method_insns(
+    dex_bytes: bytes,
+    class_desc: str,
+    method_name: str,
+    new_insns: bytes,
 ) -> bytes | None:
-    """Rewrite a boolean DEX method body to `const/4 v0, 0x0; return v0`."""
-    if len(dex_bytes) < 112 or dex_bytes[:4] != b"dex\n":
+    """Overwrite the start of a DEX method's bytecode and update checksums."""
+    if (
+        len(dex_bytes) < 112
+        or dex_bytes[:4] != b"dex\n"
+        or len(new_insns) % 2 != 0
+    ):
         return None
     str_off = struct.unpack_from("<I", dex_bytes, 60)[0]
     type_off = struct.unpack_from("<I", dex_bytes, 68)[0]
@@ -190,10 +197,13 @@ def patch_dex_method_return_false(
             if code_off == 0:
                 return None
             insns_size = struct.unpack_from("<I", dex_bytes, code_off + 12)[0]
-            if insns_size < 2:
+            if insns_size * 2 < len(new_insns):
                 return None
             out = bytearray(dex_bytes)
-            out[code_off + 16 : code_off + 20] = b"\x12\x00\x0f\x00"
+            end = code_off + 16 + insns_size * 2
+            out[code_off + 16 : end] = new_insns + b"\x00" * (
+                insns_size * 2 - len(new_insns)
+            )
             out[12:32] = hashlib.sha1(out[32:]).digest()
             struct.pack_into(
                 "<I", out, 8, zlib.adler32(out[12:]) & 0xFFFFFFFF
@@ -202,32 +212,64 @@ def patch_dex_method_return_false(
     return None
 
 
-def patch_jar_method_return_false(
-    jar_bytes: bytes, class_desc: str, method_name: str
+def patch_dex_method_return_false(
+    dex_bytes: bytes, class_desc: str, method_name: str
 ) -> bytes | None:
-    """Patch classes.dex inside a JAR so class_desc->method_name returns false."""
+    """Rewrite a boolean DEX method body to `const/4 v0, 0x0; return v0`."""
+    return patch_dex_method_insns(
+        dex_bytes, class_desc, method_name, b"\x12\x00\x0f\x00"
+    )
+
+
+def patch_jar_method_insns(
+    jar_bytes: bytes,
+    class_desc: str,
+    method_name: str,
+    new_insns: bytes,
+) -> bytes | None:
+    """Patch classes*.dex inside a JAR at class_desc->method_name."""
     src_buf = io.BytesIO(jar_bytes)
     dst_buf = io.BytesIO()
-    patched_dex: bytes | None = None
+    patched = False
     with zipfile.ZipFile(src_buf, "r") as zin, zipfile.ZipFile(
         dst_buf, "w"
     ) as zout:
         for info in zin.infolist():
             data = zin.read(info.filename)
-            if info.filename == "classes.dex":
-                patched_dex = patch_dex_method_return_false(
-                    data, class_desc, method_name
+            if (
+                not patched
+                and info.filename.startswith("classes")
+                and info.filename.endswith(".dex")
+            ):
+                cand = patch_dex_method_insns(
+                    data, class_desc, method_name, new_insns
                 )
-                if patched_dex is None:
-                    return None
-                data = patched_dex
+                if cand is not None:
+                    data = cand
+                    patched = True
             out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
             out_info.compress_type = info.compress_type
             out_info.external_attr = info.external_attr
+            if info.compress_type == zipfile.ZIP_STORED:
+                # ART mmap-loads uncompressed DEX entries and rejects
+                # JARs whose Stored DEX data is not 4-byte aligned.
+                hdr_end = (
+                    dst_buf.tell() + 30 + len(info.filename.encode("utf-8"))
+                )
+                out_info.extra = b"\x00" * ((-hdr_end) % 4)
             zout.writestr(out_info, data)
-    if patched_dex is None:
+    if not patched:
         return None
     return dst_buf.getvalue()
+
+
+def patch_jar_method_return_false(
+    jar_bytes: bytes, class_desc: str, method_name: str
+) -> bytes | None:
+    """Patch classes*.dex inside a JAR so class_desc->method_name returns false."""
+    return patch_jar_method_insns(
+        jar_bytes, class_desc, method_name, b"\x12\x00\x0f\x00"
+    )
 
 
 def prepare_tethering_jar_compat(

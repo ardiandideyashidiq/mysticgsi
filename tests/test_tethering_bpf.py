@@ -462,6 +462,96 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(patched_jar), "r") as zf:
             self.assertEqual(zf.read("classes.dex"), patched_dex)
 
+    def test_patch_persistent_data_block(self):
+        import struct
+        import zipfile
+        from tools.porting.tethering import patch_jar_method_insns
+
+        def _uleb(n: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        cls_s = b"Lcom/android/server/pdb/PersistentDataBlockService;"
+        mth_s = b"waitForInitDoneSignal"
+        buf = bytearray(112)
+        buf[:8] = b"dex\n035\x00"
+        str_data = bytearray()
+        str_offs = []
+        for s in (cls_s, mth_s):
+            str_offs.append(112 + len(str_data))
+            str_data.extend(_uleb(len(s)) + s + b"\x00")
+        buf.extend(str_data)
+        while len(buf) % 4:
+            buf.append(0)
+        str_ids_off = len(buf)
+        for off in str_offs:
+            buf.extend(struct.pack("<I", off))
+        type_ids_off = len(buf)
+        buf.extend(struct.pack("<I", 0))
+        meth_ids_off = len(buf)
+        buf.extend(struct.pack("<HHI", 0, 0, 1))
+        code_off = len(buf)
+        buf.extend(struct.pack("<HHHHII", 1, 0, 0, 0, 0, 2))
+        buf.extend(b"\x00\x00\x0e\x00")
+        class_data_off = len(buf)
+        buf.extend(
+            _uleb(0) + _uleb(0) + _uleb(1) + _uleb(0)
+            + _uleb(0) + _uleb(0x2) + _uleb(code_off)
+        )
+        while len(buf) % 4:
+            buf.append(0)
+        cls_defs_off = len(buf)
+        buf.extend(struct.pack("<8I", 0, 0, 0, 0, 0, 0, class_data_off, 0))
+        struct.pack_into("<I", buf, 32, len(buf))
+        struct.pack_into("<I", buf, 36, 112)
+        struct.pack_into("<II", buf, 56, 2, str_ids_off)
+        struct.pack_into("<II", buf, 64, 1, type_ids_off)
+        struct.pack_into("<II", buf, 88, 1, meth_ids_off)
+        struct.pack_into("<II", buf, 96, 1, cls_defs_off)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fw_dir = os.path.join(tmp, "framework")
+            oat_dir = os.path.join(fw_dir, "oat/arm64")
+            os.makedirs(oat_dir)
+            odex = os.path.join(oat_dir, "services.odex")
+            open(odex, "wb").close()
+            jar_path = os.path.join(fw_dir, "services.jar")
+            with zipfile.ZipFile(jar_path, "w") as zf:
+                zf.writestr("classes.dex", b"dummy")
+                zf.writestr("classes2.dex", bytes(buf))
+            xiaomi._patch_persistent_data_block(FakeContext(tmp))
+            self.assertFalse(os.path.exists(odex))
+            raw_jar = open(jar_path, "rb").read()
+            with zipfile.ZipFile(jar_path, "r") as zf:
+                dex2 = zf.read("classes2.dex")
+                for zi in zf.infolist():
+                    fn_len = int.from_bytes(
+                        raw_jar[zi.header_offset + 26 : zi.header_offset + 28],
+                        "little",
+                    )
+                    ex_len = int.from_bytes(
+                        raw_jar[zi.header_offset + 28 : zi.header_offset + 30],
+                        "little",
+                    )
+                    data_off = zi.header_offset + 30 + fn_len + ex_len
+                    self.assertEqual(data_off % 4, 0)
+            self.assertEqual(dex2[code_off + 16 : code_off + 18], b"\x0e\x00")
+            self.assertIsNone(
+                patch_jar_method_insns(
+                    open(jar_path, "rb").read(),
+                    "LNonExistent;",
+                    "waitForInitDoneSignal",
+                    b"\x0e\x00",
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

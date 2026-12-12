@@ -1,3 +1,4 @@
+import functools
 import glob as _glob
 import os
 import re
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from loguru import logger
 
@@ -191,8 +193,53 @@ def _remove(path, *, ignore_errors=False):
         os.remove(path)
 
 
+@functools.lru_cache(maxsize=1)
+def _find_fast_helper():
+    override = os.environ.get("MYSTIC_FAST")
+    if override:
+        candidates = [override]
+    else:
+        suffix = ".exe" if os.name == "nt" else ""
+        candidates = [
+            shutil.which("mystic-fast"),
+            str(
+                Path(__file__).resolve().parent
+                / "tools"
+                / "mystic-fast"
+                / "target"
+                / "release"
+                / f"mystic-fast{suffix}"
+            ),
+        ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _run_fast_helper(*args):
+    helper = _find_fast_helper()
+    if not helper:
+        return False
+    try:
+        rc = subprocess.run(
+            [helper, *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        return rc == 0
+    except OSError:
+        return False
+
+
 def rmrf(path):
-    for p in expand(path):
+    paths = expand(path)
+    if not paths:
+        return
+    if any(os.path.isdir(p) and not islink(p) for p in paths):
+        if _run_fast_helper("rmrf", *paths):
+            return
+    for p in paths:
         try:
             _remove(p, ignore_errors=True)
         except OSError:
@@ -249,6 +296,23 @@ def copy_file(src, dst):
 
 
 def cp_r(src, dst, *, clobber=True, exclude=None):
+    sources = expand(src)
+    if (
+        exclude is None
+        and any(os.path.isdir(s) and not islink(s) for s in sources)
+        and _find_fast_helper()
+    ):
+        flags = [] if clobber else ["--no-clobber"]
+        all_ok = True
+        for source in sources:
+            if not _run_fast_helper(
+                "cp-r", *flags, source, _target(source, dst)
+            ):
+                all_ok = False
+                break
+        if all_ok:
+            return
+
     def copy(source, target):
         if exclude and exclude(os.path.basename(source)):
             return
@@ -275,7 +339,7 @@ def cp_r(src, dst, *, clobber=True, exclude=None):
             else:
                 shutil.copy2(source, target, follow_symlinks=False)
 
-    for source in expand(src):
+    for source in sources:
         copy(source, _target(source, dst))
 
 

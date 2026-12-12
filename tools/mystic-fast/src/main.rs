@@ -9,7 +9,9 @@ fn usage() -> ! {
          mystic-fast rmrf PATH...\n  \
          mystic-fast add-hashtree-footer --image IMG --partition_name PART --algorithm ALG --key PEM\n  \
          mystic-fast verify-image --image IMG [--key PEM]\n  \
-         mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC]"
+         mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC]\n  \
+         mystic-fast erofs-index --image IMG\n  \
+         mystic-fast erofs-cat --image IMG --path PATH"
     );
     process::exit(2);
 }
@@ -84,6 +86,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             mystic_fast::avb::add_hashtree_footer(&image, &partition_name, &algorithm, &key)
                 .map_err(io_or_msg)?;
+        }
+        "erofs-index" => {
+            let mut image: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    _ => usage(),
+                }
+            }
+            let Some(image) = image else {
+                usage();
+            };
+            let fs = mystic_fast::erofs::ErofsImage::open(&image).map_err(io_or_msg)?;
+            let entries = fs.walk_all().map_err(io_or_msg)?;
+            println!("{} entries", entries.len());
+        }
+        "erofs-cat" => {
+            let mut image: Option<PathBuf> = None;
+            let mut target_path: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--path" => target_path = Some(next_val(&mut args, "--path")),
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(target_path)) = (image, target_path) else {
+                usage();
+            };
+            let fs = mystic_fast::erofs::ErofsImage::open(&image).map_err(io_or_msg)?;
+            let entries = fs.walk_all().map_err(io_or_msg)?;
+            let entry = entries
+                .into_iter()
+                .find(|e| e.path == target_path)
+                .ok_or_else(|| format!("path not found: {target_path}"))?;
+            let inode = fs.read_inode(entry.nid).map_err(io_or_msg)?;
+            let data = fs.read_file(&inode).map_err(io_or_msg)?;
+            use std::io::Write;
+            std::io::stdout().write_all(&data)?;
         }
         "verify-image" => {
             let mut image: Option<PathBuf> = None;

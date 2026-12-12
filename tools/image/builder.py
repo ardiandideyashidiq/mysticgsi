@@ -240,25 +240,53 @@ def build_system_image(
     if rc != 0:
         return rc
 
-    log("Populating filesystem with e2fsdroid")
-    # -p adds the ROM's own fs_config tables (vendor uids, modes and
-    # capabilities) on top of the AOSP defaults e2fsdroid applies anyway.
-    e2fsdroid_cmd = [
-        e2fsdroid_bin,
-        "-e",
-        "-T",
-        DEFAULT_TIMESTAMP,
-        "-p",
-        Path(
-            _fs_config_root(source_dir, work_dir, partition_dirs)
-        ).resolve().as_posix(),
-    ]
-    if file_contexts_path and os.path.isfile(file_contexts_path):
-        e2fsdroid_cmd += ["-S", Path(file_contexts_path).resolve().as_posix()]
-    e2fsdroid_cmd += ["-f", source_dir, "-a", mount_point, output_image]
-    rc = _run_step("e2fsdroid", e2fsdroid_cmd, env, output_image, log)
-    if rc != 0:
-        return rc
+    fs_config_dir = Path(
+        _fs_config_root(source_dir, work_dir, partition_dirs)
+    ).resolve().as_posix()
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper and mount_point == "/":
+        log("Populating filesystem with mystic-fast")
+        fast_cmd = [
+            fast_helper,
+            "populate-ext4",
+            "--image",
+            output_image,
+            "--source",
+            source_dir,
+            "--fs-config",
+            fs_config_dir,
+            "--timestamp",
+            DEFAULT_TIMESTAMP,
+        ]
+        if file_contexts_path and os.path.isfile(file_contexts_path):
+            fast_cmd += [
+                "--file-contexts",
+                Path(file_contexts_path).resolve().as_posix(),
+            ]
+        rc = _run_step("mystic-fast", fast_cmd, env, output_image, log)
+        if rc != 0:
+            return rc
+    else:
+        log("Populating filesystem with e2fsdroid")
+        # -p adds the ROM's own fs_config tables (vendor uids, modes and
+        # capabilities) on top of the AOSP defaults e2fsdroid applies anyway.
+        e2fsdroid_cmd = [
+            e2fsdroid_bin,
+            "-e",
+            "-T",
+            DEFAULT_TIMESTAMP,
+            "-p",
+            fs_config_dir,
+        ]
+        if file_contexts_path and os.path.isfile(file_contexts_path):
+            e2fsdroid_cmd += [
+                "-S",
+                Path(file_contexts_path).resolve().as_posix(),
+            ]
+        e2fsdroid_cmd += ["-f", source_dir, "-a", mount_point, output_image]
+        rc = _run_step("e2fsdroid", e2fsdroid_cmd, env, output_image, log)
+        if rc != 0:
+            return rc
 
     if not os.path.isfile(output_image) or os.path.getsize(output_image) == 0:
         log("Error: Output image is missing or empty after e2fsdroid")

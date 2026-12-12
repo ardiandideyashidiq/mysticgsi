@@ -367,6 +367,7 @@ dependencies = [
  "criterion",
  "getrandom",
  "rayon",
+ "regex",
  "rsa",
  "sha2",
 ]

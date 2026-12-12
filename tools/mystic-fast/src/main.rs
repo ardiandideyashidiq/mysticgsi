@@ -8,7 +8,8 @@ fn usage() -> ! {
          mystic-fast cp-r [--no-clobber] SRC DST\n  \
          mystic-fast rmrf PATH...\n  \
          mystic-fast add-hashtree-footer --image IMG --partition_name PART --algorithm ALG --key PEM\n  \
-         mystic-fast verify-image --image IMG [--key PEM]"
+         mystic-fast verify-image --image IMG [--key PEM]\n  \
+         mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC]"
     );
     process::exit(2);
 }
@@ -98,6 +99,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 usage();
             };
             mystic_fast::avb::verify_image(&image, key.as_deref()).map_err(io_or_msg)?;
+        }
+        "populate-ext4" => {
+            let mut image: Option<PathBuf> = None;
+            let mut source: Option<PathBuf> = None;
+            let mut fs_config: Option<PathBuf> = None;
+            let mut file_contexts: Option<PathBuf> = None;
+            let mut timestamp: u32 = 1_230_768_000;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--source" => source = Some(PathBuf::from(next_val(&mut args, "--source"))),
+                    "--fs-config" => {
+                        fs_config = Some(PathBuf::from(next_val(&mut args, "--fs-config")));
+                    }
+                    "--file-contexts" => {
+                        file_contexts = Some(PathBuf::from(next_val(&mut args, "--file-contexts")));
+                    }
+                    "--timestamp" => {
+                        timestamp = next_val(&mut args, "--timestamp").parse()?;
+                    }
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(source)) = (image, source) else {
+                usage();
+            };
+            mystic_fast::ext4::populate_ext4(
+                &image,
+                &source,
+                fs_config.as_deref(),
+                file_contexts.as_deref(),
+                timestamp,
+            )
+            .map_err(io_or_msg)?;
         }
         _ => usage(),
     }

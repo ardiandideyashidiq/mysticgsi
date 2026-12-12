@@ -351,14 +351,19 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
         ),
         # BrightnessSynchronizer.brightnessFloatToInt() on HyperOS returns
         # 14-bit (14..16383), while LightsService's 8-bit fallback masks
-        # with & 0xff (wrapping across the slider). Shift >> 6 and pack
-        # 0xFFRRGGBB directly for the backlight (id == 0).
+        # with & 0xff (wrapping across the slider). Shift >> 6, clamp
+        # non-zero backlight to >= 5 so the slider floor never turns the
+        # panel off, and pack 0xFFRRGGBB directly for id == 0.
         (
             "Lcom/android/server/lights/LightsManagerImpl;",
             "brightnessToColor",
             bytes.fromhex(
-                "39040e00"  # if-nez v4, +14
+                "39041500"  # if-nez v4, +21
                 "e1000506"  # ushr-int/lit8 v0, v5, 6
+                "38050700"  # if-eqz v5, +7
+                "13010500"  # const/16 v1, 5
+                "35100300"  # if-ge v0, v1, +3
+                "0110"      # move v0, v1
                 "e0010010"  # shl-int/lit8 v1, v0, 16
                 "e0020008"  # shl-int/lit8 v2, v0, 8
                 "b610"      # or-int/2addr v0, v1

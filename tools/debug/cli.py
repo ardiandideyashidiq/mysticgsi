@@ -6,6 +6,7 @@ import os
 import sys
 
 from .adb_triage import collect_device_status, format_device_status
+from .dex_inspect import inspect_jar_methods
 from .disasm import disassemble_around
 from .dsr import format_dsr_report, run_dsr_checks
 from .extract import extract_target, list_apex_contents
@@ -15,8 +16,14 @@ from .hexpatch import (
     swap_endian_32,
     verify_patches_on_source,
 )
+from .live_mount import bind_mount_target, unmount_target
 from .logcat import format_logcat_summary, pull_logcat, summarize_logcat
 from .pstore import analyze_pstore_dir, format_pstore_report, pull_pstore
+from .sepolicy import (
+    check_cil_against_neverallows,
+    parse_avc_denials,
+    pull_avc_denials,
+)
 
 
 def _parse_int(val: str) -> int:
@@ -291,6 +298,96 @@ def _cmd_verify_patch(args: argparse.Namespace) -> int:
     return 0 if rep["ok"] else 1
 
 
+def _cmd_bind_mount(args: argparse.Namespace) -> int:
+    if args.unmount:
+        res = unmount_target(
+            args.device_target,
+            restart_ui=args.restart_ui,
+            serial=args.serial,
+        )
+    else:
+        if not args.local_path:
+            print("bind-mount requires LOCAL_PATH", file=sys.stderr)
+            return 2
+        res = bind_mount_target(
+            args.local_path,
+            args.device_target,
+            restart_ui=args.restart_ui,
+            label=args.label,
+            mode=args.mode,
+            serial=args.serial,
+        )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        print(
+            f"Mounted -> {res['device_target']}"
+            + (" (restarting UI)" if res.get("restarted_ui") else "")
+        )
+    else:
+        print(f"Failed: {res.get('error')}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_sepolicy_check(args: argparse.Namespace) -> int:
+    if args.avc:
+        if args.file:
+            with open(args.file, encoding="utf-8", errors="replace") as f:
+                denials = parse_avc_denials(f.read())
+            if args.domain:
+                denials = [d for d in denials if d["source"] == args.domain]
+        else:
+            denials = pull_avc_denials(
+                domain=args.domain, serial=args.serial
+            )
+        if args.json:
+            print(json.dumps(denials, indent=2))
+        else:
+            for d in denials:
+                print(d["cil"])
+        return 0
+
+    if not args.cil or not args.rule:
+        print(
+            "Provide --avc or both --cil and --rule", file=sys.stderr
+        )
+        return 2
+    with open(args.cil, encoding="utf-8", errors="replace") as f:
+        cil_text = f.read()
+    conflicts = check_cil_against_neverallows(cil_text, args.rule)
+    if args.json:
+        print(json.dumps(conflicts, indent=2))
+    elif not conflicts:
+        print("OK: no neverallow conflicts found")
+    else:
+        for c in conflicts:
+            print(f"CONFLICT: {c['rule']}")
+            print(f"  vs {c.get('neverallow') or c.get('error')}")
+    return 0 if not conflicts else 1
+
+
+def _cmd_dex_find(args: argparse.Namespace) -> int:
+    items = inspect_jar_methods(
+        args.jar,
+        args.class_desc,
+        args.method,
+        hex_pattern=args.hex,
+    )
+    if args.json:
+        print(json.dumps(items, indent=2))
+    else:
+        for item in items:
+            line = (
+                f"{item['dex']}: {item['class_desc']}->{item['method']} "
+                f"@0x{item['code_off']:x} ({item['insns_units']}u)"
+            )
+            if "pattern_offsets" in item:
+                line += f" matches={item['pattern_offsets']}"
+            print(line)
+            print(f"  {item['insns_hex']}")
+    return 0 if items else 1
+
+
 def register_debug_subcommands(parser: argparse.ArgumentParser) -> None:
     sub = parser.add_subparsers(dest="debug_command", required=True)
 
@@ -406,3 +503,49 @@ def register_debug_subcommands(parser: argparse.ArgumentParser) -> None:
     )
     vp.add_argument("--json", action="store_true", help="emit JSON")
     vp.set_defaults(func=_cmd_verify_patch)
+
+    bm = sub.add_parser(
+        "bind-mount",
+        help="push, chcon, and bind-mount a file/dir live on device",
+    )
+    bm.add_argument("local_path", nargs="?", help="local file or directory")
+    bm.add_argument("device_target", help="target path on device")
+    bm.add_argument("--unmount", action="store_true", help="unmount target")
+    bm.add_argument(
+        "--restart-ui",
+        action="store_true",
+        help="soft-restart system_server after mount",
+    )
+    bm.add_argument(
+        "--label",
+        default="u:object_r:system_file:s0",
+        help="SELinux context to apply",
+    )
+    bm.add_argument("--mode", help="explicit chmod mode (e.g. 0755)")
+    bm.add_argument("-s", "--serial", help="ADB device serial")
+    bm.add_argument("--json", action="store_true", help="emit JSON")
+    bm.set_defaults(func=_cmd_bind_mount)
+
+    sp = sub.add_parser(
+        "sepolicy-check",
+        help="parse AVC denials into CIL or check CIL rules vs neverallows",
+    )
+    sp.add_argument("--avc", action="store_true", help="parse AVC denials")
+    sp.add_argument("--file", help="read AVC log from file")
+    sp.add_argument("--domain", help="filter AVC denials by scontext domain")
+    sp.add_argument("--cil", help="path to plat_sepolicy.cil")
+    sp.add_argument("--rule", action="append", help="candidate CIL allow rule")
+    sp.add_argument("-s", "--serial", help="ADB device serial")
+    sp.add_argument("--json", action="store_true", help="emit JSON")
+    sp.set_defaults(func=_cmd_sepolicy_check)
+
+    df = sub.add_parser(
+        "dex-find",
+        help="inspect Dalvik methods and byte patterns in a JAR/APK/DEX",
+    )
+    df.add_argument("jar", help="path to .jar, .apk, or .dex")
+    df.add_argument("class_desc", help="class descriptor substring")
+    df.add_argument("method", nargs="?", help="exact method name")
+    df.add_argument("--hex", help="hex byte pattern to search in method body")
+    df.add_argument("--json", action="store_true", help="emit JSON")
+    df.set_defaults(func=_cmd_dex_find)

@@ -1,6 +1,7 @@
 """Debugging, reverse engineering, and hex-patch verification helpers."""
 
 from .adb_triage import collect_device_status, format_device_status
+from .dex_inspect import inspect_dex_methods, inspect_jar_methods
 from .disasm import (
     disassemble_around,
     disassemble_bytes_capstone,
@@ -26,6 +27,7 @@ from .hexpatch import (
     swap_endian_32,
     verify_patch_pairs,
 )
+from .live_mount import bind_mount_target, unmount_target
 from .logcat import format_logcat_summary, pull_logcat, summarize_logcat
 from .pstore import (
     analyze_console_ramoops,
@@ -34,12 +36,19 @@ from .pstore import (
     format_pstore_report,
     pull_pstore,
 )
+from .sepolicy import (
+    check_cil_against_neverallows,
+    parse_avc_denials,
+    pull_avc_denials,
+)
 
 __all__ = [
     "analyze_console_ramoops",
     "analyze_pmsg_ramoops",
     "analyze_pstore_dir",
+    "bind_mount_target",
     "check_aarch64_hex",
+    "check_cil_against_neverallows",
     "collect_device_status",
     "decode_aarch64_insn",
     "disassemble_around",
@@ -56,13 +65,18 @@ __all__ = [
     "format_device_status",
     "format_logcat_summary",
     "format_pstore_report",
+    "inspect_dex_methods",
     "inspect_elf",
+    "inspect_jar_methods",
     "list_apex_contents",
     "normalize_hex",
+    "parse_avc_denials",
+    "pull_avc_denials",
     "pull_logcat",
     "pull_pstore",
     "suggest_unique_context",
     "summarize_logcat",
     "swap_endian_32",
+    "unmount_target",
     "verify_patch_pairs",
 ]

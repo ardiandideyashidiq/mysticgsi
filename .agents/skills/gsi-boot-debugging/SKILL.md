@@ -71,3 +71,44 @@ If `zygote` and `surfaceflinger` are `running` but bootanim never finishes:
    last `SystemServerTiming` / `Watchdog` stack before death (e.g.,
    `StartNetworkManagementService` blocking on `connectNativeNetdService`).
 2. Cross-check `init.svc.netd` and `pidof netd` / `E netd` in `logcat`.
+
+## 5. Fast Live Iteration & `mysticgsi debug` Tools
+
+1. **Test changes live via bind-mount** before running `repatch`:
+   ```sh
+   uv run mysticgsi debug bind-mount <local_file_or_dir> <device_target> [--restart-ui] [--label CONTEXT]
+   ```
+   Use `--restart-ui` when updating framework JARs, `displayconfig`,
+   `device_features`, or `usr/keylayout` (which `zygote`/`InputReader` cache).
+2. **Verify SELinux CIL rules before flashing** (no `secilc` on host):
+   ```sh
+   uv run mysticgsi debug sepolicy-check --avc --domain <domain>
+   uv run mysticgsi debug sepolicy-check --cil /tmp/plat_sepolicy.cil --rule "<cil_allow_rule>"
+   ```
+3. **Locate & verify Dalvik sub-sequences** in `.jar`/`.apk` files:
+   ```sh
+   uv run mysticgsi debug dex-find <jar> <ClassSubstr> [method] [--hex <pattern>]
+   ```
+   For `BOOTCLASSPATH` JARs (e.g. `miui-framework.jar`), delete
+   `system/framework/{,arm/,arm64/}boot-<name>.*` in addition to `oat/`.
+
+## 6. System-Side Vendor HAL Staging
+
+When staging a vendor HAL binary into `system/bin/` (e.g. `mifaced_spinel` in
+`virtual_face`):
+- `init` -> domain transitions set `AT_SECURE`, so `linker64` strips
+  `LD_LIBRARY_PATH`. Stage non-conflicting `.so` dependencies directly into
+  `system/lib64/` instead of a subdirectory.
+- Rewrite the VINTF manifest `<manifest ... type="device">` to
+  `type="framework"` in `system/etc/vintf/manifest/`.
+
+## 7. `init` Property Timing, Vendor `/proc`, and Input Keylayouts
+
+- Place `debug.sf.*` overrides in `on post-fs` (not `early-init`), after
+  `/vendor/build.prop` settles and before `surfaceflinger` starts.
+- If `init` lacks SELinux permission to write a vendor `/proc/*` node, inspect
+  `/vendor/etc/selinux/vendor_sepolicy.cil` for an allowed domain (e.g. `shell`)
+  and invoke it via `exec_background u:r:shell:s0 shell shell -- ...` on
+  `sys.boot_completed=1`.
+- Verify wake/gesture scancodes and input device paths with `getevent -lt`
+  before writing `.kl` files.

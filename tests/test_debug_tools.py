@@ -645,3 +645,132 @@ class DsrAndSuFallbackTests(unittest.TestCase):
         text = format_dsr_report(rep)
         self.assertIn("Summary:", text)
         self.assertIn("PASS", text)
+
+
+class LiveMountAndSepolicyAndDexTests(unittest.TestCase):
+    def test_bind_mount_and_unmount_build_expected_adb_cmds(self):
+        from tools.debug.live_mount import bind_mount_target, unmount_target
+
+        cmds: list[list[str]] = []
+
+        def runner(cmd: list[str]) -> tuple[int, str, str]:
+            cmds.append(cmd)
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local = os.path.join(tmp, "miui-framework.jar")
+            with open(local, "wb") as f:
+                f.write(b"JAR")
+            res = bind_mount_target(
+                local,
+                "/system_ext/framework/miui-framework.jar",
+                restart_ui=True,
+                serial="SER1",
+                runner=runner,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["restarted_ui"])
+            self.assertEqual(len(cmds), 3)
+            self.assertIn("push", cmds[1])
+            self.assertIn("mount --bind", cmds[2][-1])
+            self.assertIn("killall system_server", cmds[2][-1])
+
+            um = unmount_target(
+                "/system_ext/framework/miui-framework.jar",
+                serial="SER1",
+                runner=runner,
+            )
+            self.assertTrue(um["ok"])
+            self.assertIn("umount", cmds[3][-1])
+
+    def test_parse_avc_denials_and_check_neverallow(self):
+        from tools.debug.sepolicy import (
+            check_cil_against_neverallows,
+            parse_avc_denials,
+        )
+
+        log = (
+            "avc: denied { find } for pid=1 name=IFace "
+            "scontext=u:r:virtual_face:s0 "
+            "tcontext=u:object_r:fwk_camera_service:s0 "
+            "tclass=service_manager permissive=0\n"
+            "avc: denied { read write } for pid=1 name=face "
+            "scontext=u:r:virtual_face:s0 "
+            "tcontext=u:object_r:vendor_data_file:s0 "
+            "tclass=file permissive=0\n"
+        )
+        denials = parse_avc_denials(log)
+        self.assertEqual(len(denials), 2)
+        self.assertEqual(
+            denials[0]["cil"],
+            "(allow virtual_face fwk_camera_service (service_manager (find)))",
+        )
+
+        cil = (
+            "(typeattributeset coredomain (virtual_face shell ))\n"
+            "(typeattributeset base_typeattr_1 (and (coredomain ) (not (init ))))\n"
+            "(neverallow base_typeattr_1 vendor_data_file (file (write open)))\n"
+            "(neverallow base_typeattr_2 fwk_camera_service (service_manager (add)))\n"
+        )
+        ok = check_cil_against_neverallows(cil, [str(denials[0]["cil"])])
+        self.assertEqual(ok, [])
+        bad = check_cil_against_neverallows(cil, [str(denials[1]["cil"])])
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0]["perms"], ["write"])
+
+    def test_inspect_dex_methods_finds_method_and_hex_offset(self):
+        import struct
+        from tools.debug.dex_inspect import inspect_dex_methods
+
+        def _uleb(n: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        strs = [b"LVibrateUtils;", b"vibrate"]
+        buf = bytearray(112)
+        buf[:8] = b"dex\n035\x00"
+        sdata, soffs = bytearray(), []
+        for s in strs:
+            soffs.append(112 + len(sdata))
+            sdata.extend(_uleb(len(s)) + s + b"\x00")
+        buf.extend(sdata)
+        while len(buf) % 4:
+            buf.append(0)
+        s_off = len(buf)
+        for o in soffs:
+            buf.extend(struct.pack("<I", o))
+        t_off = len(buf)
+        buf.extend(struct.pack("<I", 0))
+        m_off = len(buf)
+        buf.extend(struct.pack("<HHI", 0, 0, 1))
+        c_off = len(buf)
+        buf.extend(struct.pack("<HHHHII", 1, 0, 0, 0, 0, 2))
+        buf.extend(b"\x12\x10\x0f\x00")
+        cd_off = len(buf)
+        buf.extend(
+            _uleb(0) + _uleb(0) + _uleb(1) + _uleb(0)
+            + _uleb(0) + _uleb(0x8) + _uleb(c_off)
+        )
+        while len(buf) % 4:
+            buf.append(0)
+        cls_off = len(buf)
+        buf.extend(struct.pack("<8I", 0, 0, 0, 0, 0, 0, cd_off, 0))
+        struct.pack_into("<I", buf, 32, len(buf))
+        struct.pack_into("<I", buf, 36, 112)
+        struct.pack_into("<II", buf, 56, 2, s_off)
+        struct.pack_into("<II", buf, 64, 1, t_off)
+        struct.pack_into("<II", buf, 88, 1, m_off)
+        struct.pack_into("<II", buf, 96, 1, cls_off)
+
+        items = inspect_dex_methods(
+            bytes(buf), "VibrateUtils", "vibrate", hex_pattern="1210"
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["pattern_offsets"], [0])

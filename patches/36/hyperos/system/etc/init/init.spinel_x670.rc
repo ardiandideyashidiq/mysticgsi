@@ -2,7 +2,62 @@
 # other GSI targets are unaffected: spinel is the donor (Xiaomi Redmi
 # Note 15 4G), Infinix-X670 is the target this build is flashed on.
 
+# Diagnostic breadcrumbs: init writes stage markers straight to the
+# kernel log (init may write /dev/kmsg), so progress is visible in
+# pstore even when the boot dies before post-fs. This matters because
+# the observed X670 failure is the vendor BoringSSL self-test at
+# early-init rebooting the device (boringssl-self-check-failed in
+# console-ramoops) before any post-fs hook can run. Keep the marker
+# text free of diag_kmsg filter terms (vold, init:, boot_completed)
+# so logd does not feed these lines back into diag_kmsg and loop.
+on early-init && property:ro.product.vendor.device=spinel
+    write /dev/kmsg "DIAG early-init"
+
+on early-init && property:ro.product.vendor.device=Infinix-X670
+    write /dev/kmsg "DIAG early-init"
+
+on init && property:ro.product.vendor.device=spinel
+    write /dev/kmsg "DIAG init"
+
+on init && property:ro.product.vendor.device=Infinix-X670
+    write /dev/kmsg "DIAG init"
+
+on fs && property:ro.product.vendor.device=spinel
+    write /dev/kmsg "DIAG fs"
+
+on fs && property:ro.product.vendor.device=Infinix-X670
+    write /dev/kmsg "DIAG fs"
+
+on property:sys.boot_completed=1 && property:ro.product.vendor.device=spinel
+    write /dev/kmsg "DIAG boot-completed"
+
+on property:sys.boot_completed=1 && property:ro.product.vendor.device=Infinix-X670
+    write /dev/kmsg "DIAG boot-completed"
+
+# Diagnostic: bring up adbd and mirror logcat into the kernel log at
+# post-fs, before the synchronous post-fs-data actions (vold checkpoint,
+# installkey) that can stall the init queue on this target. Without
+# this, a stall there leaves no adb, no bootanimation, and no log.
+on post-fs && property:ro.product.vendor.device=spinel
+    write /dev/kmsg "DIAG post-fs"
+    setprop sys.usb.config adb
+    start adbd
+    start diag_kmsg
+
+on post-fs && property:ro.product.vendor.device=Infinix-X670
+    write /dev/kmsg "DIAG post-fs"
+    setprop sys.usb.config adb
+    start adbd
+    start diag_kmsg
+
+service diag_kmsg /system/bin/sh /system/bin/diag_kmsg.sh
+    class core
+    user root
+    group root log readproc system shell
+    disabled
+
 on post-fs-data && property:ro.product.vendor.device=spinel
+    write /dev/kmsg "DIAG post-fs-data"
     # Bind-mount kernel 4.19-compatible tethering APEX binaries before
     # trigger load-bpf-programs runs stock bpfloader -> netbpfload, which
     # otherwise fails its "Android 25Q2 requires kernel 5.4" check and
@@ -11,6 +66,7 @@ on post-fs-data && property:ro.product.vendor.device=spinel
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
 
 on post-fs-data && property:ro.product.vendor.device=Infinix-X670
+    write /dev/kmsg "DIAG post-fs-data"
     # Same bind-mounts for the Infinix X670 target (mt6781, kernel 4.19).
     mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind

@@ -172,12 +172,47 @@ def _drop_hyper_bpfloader_reboot(ctx: PatchContext) -> None:
         ctx.log("Removed hyper-bpfloader-failed reboot_on_failure")
 
 
+def _disable_boringssl_self_test(ctx: PatchContext) -> None:
+    # The system BoringSSL self-tests run as synchronous exec_start on
+    # init (init.boringssl.${ro.zygote}.rc); a failure there blocks or
+    # reboots the boot before any service comes up. The test is a boot
+    # sanity gate, not needed for crypto to function, so on these
+    # legacy-kernel ports it must not gate the boot. The reboot
+    # observed on the X670 target came from the vendor
+    # boringssl_self_test*_vendor services in the target vendor
+    # partition, which is not part of this GSI image; removing the
+    # system-side exec_start/reboot directives keeps the same failure
+    # from recurring on the system path (e.g. zygote64_32 targets).
+    hw_dir = os.path.join(ctx.system_root(), "etc/init/hw")
+    removed = 0
+    for name in (
+        "init.boringssl.zygote64.rc",
+        "init.boringssl.zygote64_32.rc",
+    ):
+        path = os.path.join(hw_dir, name)
+        if fsops.islink(path):
+            continue
+        removed += fsops.drop_lines(
+            path, r"exec_start boringssl_self_test"
+        )
+        removed += fsops.drop_lines(
+            path, r"reboot_on_failure reboot,boringssl-self-check-failed"
+        )
+    removed += fsops.drop_lines(
+        os.path.join(hw_dir, "init.rc"),
+        r"reboot_on_failure reboot,boringssl-self-check-failed",
+    )
+    if removed:
+        ctx.log(f"Removed {removed} BoringSSL self-test gate line(s)")
+
+
 def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
     prepare_tethering_bpf_compat(ctx, _A16_BPF_HEXPATCHES)
     _patch_netd(ctx)
     _drop_hyper_bpfloader_reboot(ctx)
+    _disable_boringssl_self_test(ctx)
 
 
 def patch_frameworks(ctx: PatchContext) -> None:

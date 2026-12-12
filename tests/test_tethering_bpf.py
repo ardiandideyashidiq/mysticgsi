@@ -204,6 +204,37 @@ class SpinelX670RcTests(unittest.TestCase):
             )
         self.assertIn("/system/bin/netbpfload_spinel", rc)
         self.assertIn("libnetd_updatable_spinel.so", rc)
+        # Diagnostic early adb/logcat, before post-fs-data can stall.
+        self.assertIn("on post-fs &&", rc)
+        self.assertIn("setprop sys.usb.config adb", rc)
+        self.assertIn("start adbd", rc)
+        self.assertIn("start diag_kmsg", rc)
+        self.assertIn("service diag_kmsg", rc)
+        # Breadcrumbs must start at early-init: the vendor BoringSSL
+        # gate reboots there, before the post-fs diag hook can run.
+        for stage in (
+            "early-init",
+            "init",
+            "fs",
+            "post-fs",
+            "post-fs-data",
+            "boot-completed",
+        ):
+            self.assertIn(f'write /dev/kmsg "DIAG {stage}"', rc)
+
+    def test_diag_kmsg_filter_covers_init_and_boringssl(self):
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
+        )
+        script_path = os.path.join(
+            repo_root,
+            "patches/36/hyperos/system/bin/diag_kmsg.sh",
+        )
+        with open(script_path) as f:
+            script = f.read()
+        self.assertIn("init:", script)
+        self.assertIn("boringssl", script)
+        self.assertIn("/dev/kmsg", script)
 
 
 class XiaomiLegacyKernelPatchTests(unittest.TestCase):
@@ -237,6 +268,33 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
                 text = f.read()
             self.assertNotIn("reboot_on_failure", text)
             self.assertIn("oneshot", text)
+
+    def test_disable_boringssl_self_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hw_dir = os.path.join(tmp, "etc/init/hw")
+            os.makedirs(hw_dir)
+            test_rc = os.path.join(
+                hw_dir, "init.boringssl.zygote64_32.rc"
+            )
+            with open(test_rc, "w") as f:
+                f.write("on init && property:ro.product.cpu.abilist64=*\n")
+                f.write("    exec_start boringssl_self_test64\n")
+                f.write("    reboot_on_failure reboot,boringssl-self-check-failed\n")
+            init_rc = os.path.join(hw_dir, "init.rc")
+            with open(init_rc, "w") as f:
+                f.write("service boringssl_self_test64 /system/bin/boringssl_self_test64\n")
+                f.write("    reboot_on_failure reboot,boringssl-self-check-failed\n")
+                f.write("    stdio_to_kmsg\n")
+            xiaomi._disable_boringssl_self_test(FakeContext(tmp))
+            with open(test_rc) as f:
+                text = f.read()
+            self.assertNotIn("exec_start boringssl_self_test", text)
+            self.assertNotIn("boringssl-self-check-failed", text)
+            self.assertIn("on init &&", text)
+            with open(init_rc) as f:
+                text = f.read()
+            self.assertNotIn("boringssl-self-check-failed", text)
+            self.assertIn("stdio_to_kmsg", text)
 
     def test_genfs_202404_cil_asset_is_empty(self):
         repo_root = os.path.dirname(

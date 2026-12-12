@@ -10,6 +10,7 @@ fn usage() -> ! {
          mystic-fast add-hashtree-footer --image IMG --partition_name PART --algorithm ALG --key PEM\n  \
          mystic-fast verify-image --image IMG [--key PEM]\n  \
          mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC] [--erofs-layer PREFIX=IMG]... [--upper-dir DIR]...\n  \
+         mystic-fast build-erofs --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC] [--erofs-layer PREFIX=IMG]... [--upper-dir DIR]...\n  \
          mystic-fast erofs-index --image IMG\n  \
          mystic-fast erofs-cat --image IMG --path PATH"
     );
@@ -141,12 +142,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             mystic_fast::avb::verify_image(&image, key.as_deref()).map_err(io_or_msg)?;
         }
-        "populate-ext4" => {
+        "populate-ext4" | "build-erofs" => {
+            let is_erofs = cmd.as_ref() == "build-erofs";
             let mut image: Option<PathBuf> = None;
             let mut source: Option<PathBuf> = None;
             let mut fs_config: Option<PathBuf> = None;
             let mut file_contexts: Option<PathBuf> = None;
-            let mut timestamp: u32 = 1_230_768_000;
+            let mut timestamp: u64 = 1_230_768_000;
             let mut erofs_layers: Vec<(String, PathBuf)> = Vec::new();
             let mut upper_dirs: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
@@ -178,16 +180,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (Some(image), Some(source)) = (image, source) else {
                 usage();
             };
-            mystic_fast::ext4::populate_ext4(
-                &image,
-                &source,
-                fs_config.as_deref(),
-                file_contexts.as_deref(),
-                timestamp,
-                &erofs_layers,
-                &upper_dirs,
-            )
-            .map_err(io_or_msg)?;
+            if is_erofs {
+                mystic_fast::erofs_build::build_erofs(
+                    &image,
+                    &source,
+                    fs_config.as_deref(),
+                    file_contexts.as_deref(),
+                    timestamp,
+                    &erofs_layers,
+                    &upper_dirs,
+                )
+                .map_err(io_or_msg)?;
+            } else {
+                mystic_fast::ext4::populate_ext4(
+                    &image,
+                    &source,
+                    fs_config.as_deref(),
+                    file_contexts.as_deref(),
+                    timestamp as u32,
+                    &erofs_layers,
+                    &upper_dirs,
+                )
+                .map_err(io_or_msg)?;
+            }
         }
         _ => usage(),
     }

@@ -10,7 +10,7 @@ use regex::Regex;
 
 use crate::erofs::ErofsImage;
 
-const BLOCK_SIZE: usize = 4096;
+pub(crate) const BLOCK_SIZE: usize = 4096;
 const EXT4_SUPER_OFFSET: u64 = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_INODE_SIZE: usize = 256;
@@ -29,9 +29,9 @@ const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
 const EXT4_XATTR_MAGIC: u32 = 0xEA02_0000;
 const EXT4_XATTR_INDEX_SECURITY: u8 = 6;
 
-const EXT4_FT_REG_FILE: u8 = 1;
-const EXT4_FT_DIR: u8 = 2;
-const EXT4_FT_SYMLINK: u8 = 7;
+pub(crate) const EXT4_FT_REG_FILE: u8 = 1;
+pub(crate) const EXT4_FT_DIR: u8 = 2;
+pub(crate) const EXT4_FT_SYMLINK: u8 = 7;
 
 const S_IFREG: u16 = 0o100000;
 const S_IFDIR: u16 = 0o040000;
@@ -76,13 +76,13 @@ struct FsConfigEntry {
     capabilities: u64,
 }
 
-struct FsConfig {
+pub(crate) struct FsConfig {
     dirs: Vec<FsConfigEntry>,
     files: Vec<FsConfigEntry>,
 }
 
 impl FsConfig {
-    fn load(root: Option<&Path>) -> Self {
+    pub(crate) fn load(root: Option<&Path>) -> Self {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         if let Some(dir) = root {
@@ -137,7 +137,7 @@ impl FsConfig {
         }
     }
 
-    fn lookup(&self, rel_path: &str, is_dir: bool, is_link: bool) -> (u16, u16, u16, u64) {
+    pub(crate) fn lookup(&self, rel_path: &str, is_dir: bool, is_link: bool) -> (u16, u16, u16, u64) {
         let table = if is_dir { &self.dirs } else { &self.files };
         for e in table {
             if wildcard_match(&e.prefix, rel_path) {
@@ -181,12 +181,12 @@ struct ContextRule {
     prefix_len: usize,
 }
 
-struct FileContexts {
+pub(crate) struct FileContexts {
     rules: Vec<ContextRule>,
 }
 
 impl FileContexts {
-    fn load(path: Option<&Path>) -> Result<Self, String> {
+    pub(crate) fn load(path: Option<&Path>) -> Result<Self, String> {
         let mut rules = Vec::new();
         let Some(p) = path else {
             return Ok(Self { rules });
@@ -242,7 +242,7 @@ impl FileContexts {
         Ok(Self { rules })
     }
 
-    fn lookup(&self, abs_path: &str, ftype: u8) -> Option<&str> {
+    pub(crate) fn lookup(&self, abs_path: &str, ftype: u8) -> Option<&str> {
         for r in &self.rules {
             if let Some(ft) = r.file_type {
                 if ft != ftype {
@@ -261,28 +261,28 @@ impl FileContexts {
 // In-memory FS tree
 // ---------------------------------------------------------------------------
 
-enum NodeKind {
+pub(crate) enum NodeKind {
     Dir { children: Vec<usize> },
     File { host_path: PathBuf, size: u64 },
     Symlink { target: Vec<u8> },
 }
 
-struct Node {
-    name: String,
-    ino: u32,
-    uid: u16,
-    gid: u16,
-    mode: u16,
-    capabilities: u64,
-    selinux: Option<String>,
-    kind: NodeKind,
+pub(crate) struct Node {
+    pub(crate) name: String,
+    pub(crate) ino: u32,
+    pub(crate) uid: u16,
+    pub(crate) gid: u16,
+    pub(crate) mode: u16,
+    pub(crate) capabilities: u64,
+    pub(crate) selinux: Option<String>,
+    pub(crate) kind: NodeKind,
     // Allocated blocks on disk:
-    data_blocks: Vec<u32>,
-    extent_index_block: Option<u32>,
-    xattr_block: Option<u32>,
+    pub(crate) data_blocks: Vec<u32>,
+    pub(crate) extent_index_block: Option<u32>,
+    pub(crate) xattr_block: Option<u32>,
 }
 
-fn collect_tree(
+pub(crate) fn collect_tree(
     dir: &Path,
     rel_prefix: &str,
     fs_cfg: &FsConfig,
@@ -964,7 +964,7 @@ fn build_dir_blocks(entries: &[(u32, u8, &[u8])]) -> Vec<[u8; BLOCK_SIZE]> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-struct FastErofsReader {
+pub(crate) struct FastErofsReader {
     layers: Vec<(String, ErofsImage)>,
     index: HashMap<String, (usize, u64)>,
     overridden: HashSet<String>,
@@ -986,7 +986,7 @@ fn collect_upper_paths(root: &Path, dir: &Path, out: &mut HashSet<String>) {
 }
 
 impl FastErofsReader {
-    fn open(layer_specs: &[(String, PathBuf)], upper_dirs: &[PathBuf]) -> Result<Self, String> {
+    pub(crate) fn open(layer_specs: &[(String, PathBuf)], upper_dirs: &[PathBuf]) -> Result<Self, String> {
         let mut layers = Vec::with_capacity(layer_specs.len());
         let mut index = HashMap::new();
         for (prefix, img_path) in layer_specs {
@@ -1018,7 +1018,7 @@ impl FastErofsReader {
         })
     }
 
-    fn read_unmodified(&self, rel_path: &Path, expected_size: u64) -> Option<Vec<u8>> {
+    pub(crate) fn read_unmodified(&self, rel_path: &Path, expected_size: u64) -> Option<Vec<u8>> {
         let rel_str = rel_path.to_string_lossy();
         if self.overridden.contains(rel_str.as_ref()) {
             return None;

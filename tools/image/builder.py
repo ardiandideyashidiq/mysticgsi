@@ -343,7 +343,10 @@ def build_erofs_image(
         return 1
 
     _prepare_source(source_dir, mount_point)
-    _strip_host_xattrs(source_dir)
+    fast_helper = fsops._find_fast_helper()
+    use_fast = bool(fast_helper and compressor == "lz4" and mount_point == "/")
+    if not use_fast:
+        _strip_host_xattrs(source_dir)
 
     work_dir = staging_dir or os.path.dirname(output_image) or "."
     if not file_contexts_path:
@@ -356,32 +359,57 @@ def build_erofs_image(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    log(f"Creating {compressor}-compressed EROFS filesystem")
-    # mkfs.erofs defaults to the host's page size (16K on Apple silicon),
-    # which devices with 4K pages can't mount. --product-out finds the ROM's
-    # fs_config tables the way e2fsdroid's -p does.
-    mkfs_cmd = [
-        mkfs_bin,
-        f"-z{compressor}",
-        "-b",
-        str(BLOCK_SIZE),
-        "-T",
-        DEFAULT_TIMESTAMP,
-        f"--mount-point={mount_point}",
-        "--product-out="
-        + Path(
-            _fs_config_root(source_dir, work_dir, partition_dirs)
-        ).resolve().as_posix(),
-    ]
-    if file_contexts_path and os.path.isfile(file_contexts_path):
-        mkfs_cmd.append(
-            "--file-contexts="
-            + Path(file_contexts_path).resolve().as_posix()
+    fs_config_dir = Path(
+        _fs_config_root(source_dir, work_dir, partition_dirs)
+    ).resolve().as_posix()
+    if use_fast:
+        log("Creating lz4-compressed EROFS filesystem with mystic-fast")
+        fast_cmd = [
+            fast_helper,
+            "build-erofs",
+            "--image",
+            output_image,
+            "--source",
+            source_dir,
+            "--fs-config",
+            fs_config_dir,
+            "--timestamp",
+            DEFAULT_TIMESTAMP,
+        ]
+        if file_contexts_path and os.path.isfile(file_contexts_path):
+            fast_cmd += [
+                "--file-contexts",
+                Path(file_contexts_path).resolve().as_posix(),
+            ]
+        for prefix, img_path in erofs_layers or ():
+            fast_cmd += ["--erofs-layer", f"{prefix}={img_path}"]
+        for up_dir in upper_dirs or ():
+            fast_cmd += ["--upper-dir", up_dir]
+        rc = _run_step("mystic-fast", fast_cmd, os.environ.copy(), output_image, log)
+    else:
+        log(f"Creating {compressor}-compressed EROFS filesystem")
+        # mkfs.erofs defaults to the host's page size (16K on Apple silicon),
+        # which devices with 4K pages can't mount. --product-out finds the ROM's
+        # fs_config tables the way e2fsdroid's -p does.
+        mkfs_cmd = [
+            mkfs_bin,
+            f"-z{compressor}",
+            "-b",
+            str(BLOCK_SIZE),
+            "-T",
+            DEFAULT_TIMESTAMP,
+            f"--mount-point={mount_point}",
+            "--product-out=" + fs_config_dir,
+        ]
+        if file_contexts_path and os.path.isfile(file_contexts_path):
+            mkfs_cmd.append(
+                "--file-contexts="
+                + Path(file_contexts_path).resolve().as_posix()
+            )
+        mkfs_cmd += [output_image, source_dir]
+        rc = _run_step(
+            "mkfs.erofs", mkfs_cmd, os.environ.copy(), output_image, log
         )
-    mkfs_cmd += [output_image, source_dir]
-    rc = _run_step(
-        "mkfs.erofs", mkfs_cmd, os.environ.copy(), output_image, log
-    )
     if rc != 0:
         return rc
 

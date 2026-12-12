@@ -17,6 +17,7 @@ import buildlock
 import fsops
 import make
 import tools
+from tools.debug.cli import register_debug_subcommands
 from tools.host import configure_environment
 from tools.image.adb import read_public_key
 from tools.image.signing import signing_parameters
@@ -650,6 +651,13 @@ def main():
         "-y", "--yes", action="store_true", help="skip the confirmation"
     )
     clean.set_defaults(func=cmd_clean)
+
+    debug = sub.add_parser(
+        "debug",
+        parents=[log_options],
+        help="debugging, reverse engineering, and hex-patch verification",
+    )
+    register_debug_subcommands(debug)
 
     args = ap.parse_args()
     configure_logging(args.log_level, args.log_file)

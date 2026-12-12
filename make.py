@@ -104,6 +104,7 @@ class RomPorter:
         self.output_images = {}
         self.avb_key = None
         self.adb_pubkey: bytes | None = None
+        self.adb_pubkey_path: str | None = None
         self.adb_insecure = False
         self.base_firmware = None
         self.work_dir = f"{tmp_dir}/{rom_name}"
@@ -158,6 +159,10 @@ class RomPorter:
             self.log("Unpacking images failed. Check logs.")
             return -1
 
+        return self._patch_prepare_image()
+
+    def _patch_prepare_image(self) -> int:
+        """Patch, prepare and image stages shared by build and repatch."""
         self.logger.set_progress(50)
         self.logger.set_state("patch")
 
@@ -193,6 +198,46 @@ class RomPorter:
         self.log("Done!")
 
         return 0
+
+    @staticmethod
+    def _discover_retained_images(images_dir: str) -> dict[str, str]:
+        found = {}
+        if not os.path.isdir(images_dir):
+            return found
+        for name in sorted(os.listdir(images_dir)):
+            path = os.path.join(images_dir, name)
+            if not name.endswith(".img") or not os.path.isfile(path):
+                continue
+            partition = name.split(".")[0]
+            if partition in RomPorter.PARTITION_NAMES:
+                found[partition] = path
+        return found
+
+    def repatch(self) -> int:
+        """
+        Re-runs unpack/patch/prepare/image from the raw partition images
+        a previous build retained in tmp/<rom_name>/images, skipping
+        firmware extraction. Returns 0 on success, -1 on failure.
+        """
+        self.images_dir = os.path.join(self.work_dir, "images")
+        retained = self._discover_retained_images(self.images_dir)
+        if "system" not in retained:
+            self.log(
+                f"No retained system image in {self.images_dir}; "
+                "run a full build first"
+            )
+            return -1
+        self.image_files = retained
+
+        self.logger.set_progress(30)
+        self.logger.set_state("unpack")
+        self.log(f"Repatching from retained images in {self.images_dir}")
+
+        res = self._unpack_partitions()
+        if res != 0:
+            self.log("Unpacking images failed. Check logs.")
+            return -1
+        return self._patch_prepare_image()
 
     def _unpack_image(self, name: str, path: str, out: str) -> int:
         fs = tools.detect_filesystem(path)

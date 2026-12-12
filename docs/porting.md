@@ -17,7 +17,9 @@ build coordinator.
 | `vendors/` | Vendor edits, naming, and ROM type detection |
 
 Build stages, partition merging, and image generation remain in `make.py`.
-`cli.py rebuild` only rebuilds the prepared image tree.
+`cli.py rebuild` only rebuilds the prepared image tree; `cli.py repatch`
+re-runs unpacking, patching, and preparing from the raw partition images
+a build retained in `tmp/<name>/images/`, skipping firmware extraction.
 
 ## Adding a vendor patch
 

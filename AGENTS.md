@@ -39,6 +39,7 @@ uv run mysticgsi build <name> <firmware|URL> \
     [--format lz4|lz4hc|lzma] [--compress] [--no-merge] [--no-debloat] \
     [--avb-key key.pem] [--adb-pubkey k.pub | --adb-insecure]
 uv run mysticgsi rebuild <name>  # re-images edited tmp/<name>/images
+uv run mysticgsi repatch <name>  # re-patches from retained raw imgs in tmp/<name>/images (no firmware extraction)
 uv run mysticgsi list            # reads tmp/gsilist.json
 uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
 ```
@@ -55,7 +56,9 @@ uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
 
 - `cli.py` → `make.RomPorter.build()`: extract → unpack → patch → prepare →
   image/sign. `make.py` owns stages, partition merging and metadata;
-  `rebuild` only re-images the prepared tree.
+  `rebuild` only re-images the prepared tree; `repatch` re-runs
+  unpack → patch → prepare → image from the retained raw partition
+  images, reusing the build flags recorded in `tmp/gsilist.json`.
 - `tools/extractor/` — firmware formats in `formats/` (payload, super,
   sparse, sdat, samsung, kdz, pac, qfil, sin, ozip, uapp, puff, delta,
   verity), dispatch in `engine.extract_firmware()`.

@@ -103,6 +103,9 @@ def append_list(wt: make.RomPorter):
             "output_name": wt.output_name,
             "output_path": wt.output_path,
             "no_merge": wt.no_merge,
+            "debloat": wt.debloat,
+            "adb_insecure": wt.adb_insecure,
+            "adb_pubkey_path": wt.adb_pubkey_path,
             "format": wt.erofs_format,
             "image_partitions": wt.image_partitions,
             "output_images": wt.output_images,
@@ -186,6 +189,7 @@ def cmd_build(args):
         except (OSError, ValueError) as e:
             print(f"--adb-pubkey: {e}", file=sys.stderr)
             return 2
+        wt.adb_pubkey_path = args.adb_pubkey
 
     with buildlock.hold(on_busy=wait_for_lock):
         if "://" in args.source:
@@ -257,6 +261,84 @@ def cmd_rebuild(args):
             if part == "system" else ""
         )
         print(f"{image}{size}")
+    if args.compress:
+        print(f"{wt.output_path}.zip")
+    return 0
+
+
+def cmd_repatch(args):
+    entries = read_list()
+    entry = next(
+        (e for e in reversed(entries) if e.get("rom_name") == args.name), None
+    )
+    if entry is None:
+        print(f"no build named {args.name!r} in {GSILIST}", file=sys.stderr)
+        return 1
+    try:
+        tools.check_environment(erofs_tools(entry.get("format")))
+    except (RuntimeError, OSError) as e:
+        print(e, file=sys.stderr)
+        return 1
+
+    wt = make.RomPorter(entry["rom_name"], entry.get("variant_tag", ""))
+    wt.rom_type = entry.get("rom_type", "auto")
+    wt.override_rom_type = entry.get("override_rom_type", "default")
+    wt.no_merge = entry.get("no_merge", False)
+    wt.erofs_format = entry.get("format")
+    wt.debloat = entry.get("debloat", True) and not args.no_debloat
+    wt.image_partitions = entry.get("image_partitions", ["system"])
+    wt.avb_key = args.avb_key
+    wt.logger = ConsoleLogger()
+
+    # ADB mode: explicit flags win, otherwise reuse the recorded build's.
+    wt.adb_insecure = entry.get("adb_insecure", False)
+    wt.adb_pubkey_path = entry.get("adb_pubkey_path")
+    if args.adb_insecure:
+        wt.adb_insecure = True
+        wt.adb_pubkey_path = None
+    elif args.adb_pubkey is not None:
+        wt.adb_insecure = False
+        wt.adb_pubkey_path = args.adb_pubkey
+    if wt.adb_insecure:
+        print(
+            "Warning: unauthenticated ADB is recommended for local testing only.",
+            file=sys.stderr,
+        )
+    elif wt.adb_pubkey_path is not None:
+        try:
+            wt.adb_pubkey = read_public_key(wt.adb_pubkey_path)
+        except (OSError, ValueError) as e:
+            print(
+                f"--adb-pubkey: {e}; recorded key for this build is "
+                "unreadable, pass --adb-pubkey/--adb-insecure to override",
+                file=sys.stderr,
+            )
+            return 2
+
+    with buildlock.hold(on_busy=wait_for_lock):
+        rc = wt.repatch()
+        if rc != 0:
+            print(f"repatch failed ({rc})", file=sys.stderr)
+            return 1
+        if args.compress and wt.compress_output() != 0:
+            print("compression failed", file=sys.stderr)
+            return 1
+        entry["rom_type"] = wt.rom_type
+        entry["output"] = wt.output
+        entry["output_name"] = wt.output_name
+        entry["output_path"] = wt.output_path
+        entry["debloat"] = wt.debloat
+        entry["adb_insecure"] = wt.adb_insecure
+        entry["adb_pubkey_path"] = wt.adb_pubkey_path
+        entry["image_partitions"] = wt.image_partitions
+        entry["output_images"] = wt.output_images
+        write_list(entries)
+
+    print()
+    print(summarize(wt.output))
+    print()
+    for image in wt.output_images.values():
+        print(image)
     if args.compress:
         print(f"{wt.output_path}.zip")
     return 0
@@ -401,14 +483,44 @@ def main():
     rebuild.add_argument(
         "--compress", action="store_true", help="also produce a .zip"
     )
-    for command in (build, rebuild):
+    rebuild.set_defaults(func=cmd_rebuild)
+
+    repatch = sub.add_parser(
+        "repatch",
+        help="re-run patching and imaging from the raw partition images "
+        "retained in tmp/<name>/images (skips firmware extraction)",
+    )
+    repatch.add_argument("name", help="name of an earlier build")
+    repatch.add_argument(
+        "--compress", action="store_true", help="also produce a .zip"
+    )
+    repatch.add_argument(
+        "--no-debloat",
+        action="store_true",
+        help="keep the apps the ROM's patch set would remove "
+        "(overrides the recorded build flag)",
+    )
+    repatch_adb = repatch.add_mutually_exclusive_group()
+    repatch_adb.add_argument(
+        "--adb-pubkey",
+        metavar="PATH",
+        help="embed a personal ADB public key and require authentication "
+        "(overrides the recorded build flag)",
+    )
+    repatch_adb.add_argument(
+        "--adb-insecure",
+        action="store_true",
+        help="disable ADB authentication for local testing "
+        "(overrides the recorded build flag)",
+    )
+    for command in (build, rebuild, repatch):
         command.add_argument(
             "--avb-key",
             type=avb_key_path,
             metavar="PEM",
             help="RSA private key for AVB signing (default: AOSP test key)",
         )
-    rebuild.set_defaults(func=cmd_rebuild)
+    repatch.set_defaults(func=cmd_repatch)
 
     lst = sub.add_parser("list", help=f"list builds recorded in {GSILIST}")
     lst.set_defaults(func=cmd_list)

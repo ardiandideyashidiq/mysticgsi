@@ -155,6 +155,7 @@ uv sync
 ```sh
 uv run mysticgsi build <name> <firmware|URL> [--type <type>] [--format <lz4|lz4hc|lzma>] [--compress] [--adb-pubkey <adbkey.pub>]
 uv run mysticgsi rebuild <name> [--compress]
+uv run mysticgsi repatch <name> [--compress]
 uv run mysticgsi list
 uv run mysticgsi clean
 ```
@@ -184,6 +185,7 @@ ZUCCHINI and LZ4DIFF patches aren't supported.
 ```sh
 build - Build a new ROM image
 rebuild - Rebuild an existing ROM image
+repatch - Re-run patching from the retained partition images, skipping firmware extraction
 list - List all builds
 clean - Clean up all builds
 ```

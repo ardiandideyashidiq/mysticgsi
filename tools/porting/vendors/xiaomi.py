@@ -238,6 +238,30 @@ def _allow_init_mounton_tethering(ctx: PatchContext) -> None:
     )
 
 
+def _label_patched_netbpfload(ctx: PatchContext) -> None:
+    # The bpfloader domain may entrypoint only from bpfloader_exec
+    # files, but the staged bind-mount source in system/bin would
+    # otherwise be labelled system_file by the generic rules. Give
+    # the exact path the label its APEX target file carries.
+    path = os.path.join(
+        ctx.system_root(), "etc/selinux/plat_file_contexts"
+    )
+    rule = "/system/bin/netbpfload_spinel\tu:object_r:bpfloader_exec:s0\n"
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError as e:
+        ctx.log(f"netbpfload label: cannot read {path} ({e})")
+        return
+    if "netbpfload_spinel" in text:
+        return
+    if text and not text.endswith("\n"):
+        text += "\n"
+    with open(path, "w") as f:
+        f.write(text + rule)
+    ctx.log("Labelled netbpfload_spinel as bpfloader_exec")
+
+
 def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
@@ -246,6 +270,7 @@ def after_rom_patches(ctx: PatchContext) -> None:
     _drop_hyper_bpfloader_reboot(ctx)
     _disable_boringssl_self_test(ctx)
     _allow_init_mounton_tethering(ctx)
+    _label_patched_netbpfload(ctx)
 
 
 def patch_frameworks(ctx: PatchContext) -> None:

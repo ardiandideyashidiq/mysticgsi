@@ -221,6 +221,14 @@ class SpinelX670RcTests(unittest.TestCase):
             "boot-completed",
         ):
             self.assertIn(f'write /dev/kmsg "DIAG {stage}"', rc)
+        # Diagnostic manual netbpfload run captured to the kernel log.
+        self.assertIn("exec_start diag_bpf", rc)
+        self.assertIn("service diag_bpf", rc)
+        self.assertIn("file /dev/kmsg w", rc)
+        self.assertIn("seclabel u:r:bpfloader:s0", rc)
+        self.assertIn(
+            "/apex/com.android.tethering/bin/netbpfload", rc
+        )
 
     def test_diag_kmsg_filter_covers_init_and_boringssl(self):
         repo_root = os.path.dirname(
@@ -317,6 +325,25 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
                 1,
             )
             self.assertTrue(text.startswith("(type init)\n"))
+
+    def test_label_patched_netbpfload_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_dir = os.path.join(tmp, "etc/selinux")
+            os.makedirs(policy_dir)
+            path = os.path.join(policy_dir, "plat_file_contexts")
+            with open(path, "w") as f:
+                f.write("/system/bin/logcat\tu:object_r:logcat_exec:s0\n")
+            ctx = FakeContext(tmp)
+            xiaomi._label_patched_netbpfload(ctx)
+            xiaomi._label_patched_netbpfload(ctx)
+            with open(path) as f:
+                text = f.read()
+            self.assertEqual(text.count("netbpfload_spinel"), 1)
+            self.assertIn(
+                "/system/bin/netbpfload_spinel\t"
+                "u:object_r:bpfloader_exec:s0",
+                text,
+            )
 
     def test_genfs_202404_cil_asset_is_empty(self):
         repo_root = os.path.dirname(

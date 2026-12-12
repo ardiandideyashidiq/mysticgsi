@@ -1,7 +1,7 @@
 """Reconstruct real OTA partitions and record their manifest hashes.
 
 Run from the repository root:
-  PYTHONPATH=. .venv/bin/python tests/verify_real_ota.py --help
+  PYTHONPATH=. uv run python tests/verify_real_ota.py --help
 Downloads and flashing are deliberately left to the caller.
 """
 

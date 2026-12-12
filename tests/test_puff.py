@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -74,7 +75,7 @@ class PuffSetupTests(unittest.TestCase):
                     ["--puffdiff"] if enabled else []
                 )
                 with (
-                    patch.object(setup_host.sys, "argv", args),
+                    patch.object(sys, "argv", args),
                     patch.object(
                         setup_host.platform, "system", return_value="Darwin"
                     ),
@@ -82,7 +83,7 @@ class PuffSetupTests(unittest.TestCase):
                     patch.object(setup_host, "build_puffpatch") as native,
                 ):
                     setup_host.main()
-                host.assert_called_once_with(True)
+                host.assert_called_once_with()
                 self.assertEqual(native.call_count, int(enabled))
 
     def test_invalid_override_does_not_fall_back(self):

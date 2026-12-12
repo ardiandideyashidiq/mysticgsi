@@ -14,7 +14,8 @@
     {
       devShells = forAllSystems (pkgs:
         let
-          # requirements-dev.txt, resolved from nixpkgs instead of pip.
+          # pyproject.toml dependencies (runtime + dev group), resolved
+          # from nixpkgs instead of uv.lock.
           python = pkgs.python313.withPackages (ps: with ps; [
             requests         # naming downloads from Content-Disposition
             protobuf         # payload.bin manifests

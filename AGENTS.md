@@ -9,21 +9,24 @@ root plus the `tools/` package. **Always run from the repo root**: `tmp/`,
 ## Setup and verification
 
 ```sh
-./setup_host.py --dev   # system pkgs + .venv (requirements-dev.txt)
-.venv/bin/ruff check .  # lint gate (CONTRIBUTING: both must pass)
-.venv/bin/python -m unittest discover -s tests -v
+./setup_host.py         # system pkgs + uv sync (creates .venv from uv.lock)
+uv run ruff check .     # lint gate (CONTRIBUTING: both must pass)
+uv run python -m unittest discover -s tests -v
 ```
 
-- A runtime-only `.venv` has no `ruff`; use `--dev` (or Nix: `nix develop`,
-  which provides deps but no `.venv`). There is no CI workflow and no
+- `uv sync` includes the `dev` group (Ruff) by default; `uv sync --no-dev`
+  for runtime only. `uv.lock` is the dependency source of truth — after
+  editing deps in `pyproject.toml`, regenerate with `uv lock` and commit it.
+  Nix (`nix develop`) is a separate environment with no `mysticgsi` script;
+  there run `python3 cli.py …` as in README. There is no CI workflow and no
   formatter — `ruff check` only (`pyproject.toml`: E/F/W, E501 ignored,
   excludes `tmp`, `out`, `*_pb2.py`, `tools/avb/avbtool.py`). Keep lines
   ≤79 anyway per CONTRIBUTING.
-- Single test: `... -m unittest discover -s tests -p test_payload.py -v`
-  or `-k <substring>`. `tests/` is not a package — `tests.test_x` /
-  `python -m test_x` from root fail.
+- Single test: `uv run python -m unittest discover -s tests -p
+  test_payload.py -v` or `-k <substring>`. `tests/` is not a package —
+  `tests.test_x` / `python -m test_x` from root fail.
 - `tests/verify_real_ota.py` is a manual harness (needs real large OTAs,
-  `PYTHONPATH=. .venv/bin/python tests/verify_real_ota.py --base … --update …
+  `PYTHONPATH=. uv run python tests/verify_real_ota.py --base … --update …
   --work-dir … --partitions system`); discovery does not run it.
 - PUFFDIFF tests skip (3) until the Rust helper is built:
   `./setup_host.py --puffdiff` (Cargo 1.83+, builds `tools/puffpatch/`).
@@ -31,13 +34,13 @@ root plus the `tools/` package. **Always run from the repo root**: `tmp/`,
 ## Running a build
 
 ```sh
-.venv/bin/python cli.py build <name> <firmware|URL> \
+uv run mysticgsi build <name> <firmware|URL> \
     [--type <type[:custom]>] [--base-firmware <prev-full|raw-img-dir>] \
     [--format lz4|lz4hc|lzma] [--compress] [--no-merge] [--no-debloat] \
     [--avb-key key.pem] [--adb-pubkey k.pub | --adb-insecure]
-.venv/bin/python cli.py rebuild <name>  # re-images edited tmp/<name>/images
-.venv/bin/python cli.py list            # reads tmp/gsilist.json
-.venv/bin/python cli.py clean [-y]      # wipes tmp/ AND out/ (rebuild state)
+uv run mysticgsi rebuild <name>  # re-images edited tmp/<name>/images
+uv run mysticgsi list            # reads tmp/gsilist.json
+uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
 ```
 
 - Only one build at a time: `buildlock.hold()` on `.build.lock`

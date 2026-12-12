@@ -6,11 +6,9 @@ import os
 import platform
 import shutil
 import subprocess
-import sys
 
 
 ROOT = Path(__file__).resolve().parent
-MIN_PYTHON = (3, 10)
 
 
 BREW_PACKAGES = [
@@ -89,36 +87,32 @@ def as_root(cmd):
     subprocess.run(cmd, check=True)
 
 
-def setup_macos(dev):
+def setup_macos():
     if not shutil.which("brew"):
         raise RuntimeError("install Homebrew first: https://brew.sh")
 
     print("Installing Homebrew packages")
     subprocess.run(["brew", "install", *BREW_PACKAGES], check=True)
-
-    prefix = subprocess.run(
-        ["brew", "--prefix", "python@3.13"], capture_output=True, text=True, check=True
-    )
-    make_venv(Path(prefix.stdout.strip()) / "bin/python3.13", dev)
+    sync_with_uv()
 
 
-def setup_debian(dev):
+def setup_debian():
     print("Installing apt packages")
     as_root(["apt-get", "update"])
     as_root(["apt-get", "install", "-y", *APT_PACKAGES])
     if not shutil.which("java"):
         print("Java not found. Installing default-jre-headless")
         as_root(["apt-get", "install", "-y", "default-jre-headless"])
-    make_venv("python3", dev)
+    sync_with_uv()
 
 
-def setup_arch(dev):
+def setup_arch():
     print("Installing pacman packages")
     as_root(["pacman", "-Syu", "--needed", *PACMAN_PACKAGES])
     if not shutil.which("java"):
         print("Java not found. Installing jre17-openjdk-headless")
         as_root(["pacman", "-S", "--needed", "jre17-openjdk-headless"])
-    make_venv("python", dev)
+    sync_with_uv()
 
 
 def setup_nixos():
@@ -142,7 +136,7 @@ def setup_nixos():
     print("Then run builds with: python3 cli.py build <name> <firmware>")
 
 
-def setup_windows(dev):
+def setup_windows():
     if not shutil.which("winget"):
         raise RuntimeError("install App Installer first to get winget")
 
@@ -156,17 +150,17 @@ def setup_windows(dev):
         )
         if (result.returncode & 0xFFFFFFFF) not in (0, 0x8A15002B):
             result.check_returncode()
-    make_venv(sys.executable, dev)
+    sync_with_uv()
 
 
-def setup_fedora(dev):
+def setup_fedora():
     print("Installing dnf packages")
     as_root(["dnf", "update", "-y"])
     as_root(["dnf", "install", "-y", "--skip-unavailable", *DNF_PACKAGES])
     if not shutil.which("java"):
         print("Java not found. Installing java-openjdk-headless")
         as_root(["dnf", "install", "-y", "java-openjdk-headless"])
-    make_venv("python3", dev)
+    sync_with_uv()
 
 
 def zypper_install(packages):
@@ -198,7 +192,7 @@ def zypper_install(packages):
         print("Could not install: " + ", ".join(missing))
 
 
-def setup_opensuse(dev):
+def setup_opensuse():
     print("Installing zypper packages")
     as_root(["zypper", "--non-interactive", "refresh"])
     zypper_install(ZYPPER_PACKAGES)
@@ -208,7 +202,7 @@ def setup_opensuse(dev):
             zypper_install([package])
             if shutil.which("java"):
                 break
-    make_venv("python3", dev)
+    sync_with_uv()
 
 
 def check_distro():
@@ -235,28 +229,15 @@ def check_distro():
     raise RuntimeError("Unsupported Linux distro")
 
 
-def make_venv(python, dev):
-    version = subprocess.run(
-        [str(python), "-c", "import sys; print(*sys.version_info[:2])"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    if tuple(map(int, version.stdout.split())) < MIN_PYTHON:
-        raise RuntimeError("Python 3.10 or newer is required")
-
-    venv = ROOT / ".venv"
-    venv_python = venv / (
-        "Scripts/python.exe" if os.name == "nt" else "bin/python"
-    )
-    requirements = ROOT / ("requirements-dev.txt" if dev else "requirements.txt")
-
-    subprocess.run([str(python), "-m", "venv", str(venv)], check=True)
-    subprocess.run(
-        [str(venv_python), "-m", "pip", "install", "-r", str(requirements)],
-        check=True,
-    )
-    print(f"Done. Build a GSI with: {venv_python} cli.py build <name> <firmware>")
+def sync_with_uv():
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError(
+            "uv not found on PATH -- install it first: "
+            "https://docs.astral.sh/uv/getting-started/installation/"
+        )
+    subprocess.run([uv, "sync"], cwd=ROOT, check=True)
+    print("Done. Build a GSI with: uv run mysticgsi build <name> <firmware>")
 
 
 def build_puffpatch():
@@ -287,32 +268,36 @@ def main():
     parser = argparse.ArgumentParser(
         description="Install MysticGSI dependencies"
     )
-    parser.add_argument("--dev", action="store_true")
+    parser.add_argument(
+        "--dev",
+        action="store_true",
+        help="accepted for compatibility; uv syncs dev dependencies "
+        "by default",
+    )
     parser.add_argument(
         "--puffdiff",
         action="store_true",
         help="also build the PUFFDIFF helper (requires Rust/Cargo)",
     )
     args = parser.parse_args()
-    dev = args.dev
 
     system = platform.system()
     if system == "Darwin":
-        setup_macos(dev)
+        setup_macos()
     elif system == "Linux":
         distro = check_distro()
         if distro == "debian":
-            setup_debian(dev)
+            setup_debian()
         elif distro == "arch":
-            setup_arch(dev)
+            setup_arch()
         elif distro == "nixos":
             setup_nixos()
         elif distro == "fedora":
-            setup_fedora(dev)
+            setup_fedora()
         elif distro == "opensuse":
-            setup_opensuse(dev)
+            setup_opensuse()
     elif system == "Windows":
-        setup_windows(dev)
+        setup_windows()
     else:
         raise RuntimeError(f"Unsupported OS: {system}")
     if args.puffdiff:

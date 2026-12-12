@@ -6,8 +6,8 @@ fixes are all welcome.
 ## Getting started
 
 ```sh
-./setup_host.py --dev
-.venv/bin/ruff check .
+./setup_host.py
+uv run ruff check .
 ```
 
 Both must pass before you open a pull request.

@@ -1,3 +1,41 @@
+[project]
+name = "mysticgsi"
+version = "0.1.0"
+description = "Build a GSI (Generic System Image) from stock Android firmware"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    "protobuf>=4.21.0",
+    "pycryptodome>=3.18.0",
+    "lz4>=4.3.0",
+    "brotli>=1.0.9",
+    "zstandard>=0.20.0",
+    "py7zr>=0.20.0",
+]
+
+[project.scripts]
+mysticgsi = "cli:main"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+# Flat layout: top-level application modules plus the tools package
+# (including the namespace subpackage tools.extractor.formats).
+[tool.setuptools]
+py-modules = ["assets", "buildlock", "cli", "fsops", "make", "setup_host"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tools*"]
+namespaces = true
+
 [tool.ruff]
 line-length = 79
 extend-exclude = ["tmp", "out", "*_pb2.py", "tools/avb/avbtool.py"]

@@ -48,15 +48,19 @@ git clone https://github.com/MysticGSI/mysticgsi.git && cd mysticgsi
 python setup_host.py
 ```
 
-On macOS, Debian/Ubuntu, Arch, Fedora, openSUSE and Windows, the script installs system packages and
-creates `.venv`. On NixOS, it checks the development shell. Native image
-tools and the Apktool JAR are bundled with the repository.
+On macOS, Debian/Ubuntu, Arch, Fedora, openSUSE and Windows, first install
+[uv](https://docs.astral.sh/uv/getting-started/installation/); the script
+then installs system packages and runs `uv sync` (creates `.venv` from
+`uv.lock`, dev dependencies included by default). On NixOS, it checks the
+development shell. Native image tools and the Apktool JAR are bundled with
+the repository.
 
 ### Manual setup
 
-Swap `requirements.txt` for `requirements-dev.txt` if you want the dev tools.
-The bundled Apktool JAR needs Java; native image tools are under
-`tools/bin/<platform>/<architecture>`.
+Run `uv sync` in each manual setup below to create `.venv` from `uv.lock`
+(the `dev` group, incl. Ruff, is synced by default; use `uv sync --no-dev`
+for runtime only). The bundled Apktool JAR needs Java; native image tools
+are under `tools/bin/<platform>/<architecture>`.
 
 <details>
 <summary>macOS</summary>
@@ -65,8 +69,7 @@ The bundled Apktool JAR needs Java; native image tools are under
 xcode-select --install
 brew install python@3.13 curl aria2 gpatch openssl@3 openjdk@17
 export PATH="$(brew --prefix openjdk@17)/bin:$PATH"
-"$(brew --prefix python@3.13)/bin/python3.13" -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+uv sync
 ```
 
 </details>
@@ -78,8 +81,7 @@ export PATH="$(brew --prefix openjdk@17)/bin:$PATH"
 sudo apt-get update
 sudo apt-get install -y python3 python3-venv python3-pip curl aria2 \
     openssl patch ca-certificates libarchive-tools default-jre-headless
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+uv sync
 ```
 
 </details>
@@ -90,8 +92,7 @@ python3 -m venv .venv
 ```sh
 sudo pacman -Syu --needed python python-pip curl aria2 openssl patch \
     libarchive jre17-openjdk-headless
-python -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+uv sync
 ```
 
 </details>
@@ -103,8 +104,7 @@ python -m venv .venv
 sudo dnf update -y
 sudo dnf install -y --skip-unavailable python3 python3-pip curl aria2 openssl patch \
     ca-certificates libarchive java-openjdk-headless
-python -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+uv sync
 ```
 
 </details>
@@ -116,8 +116,7 @@ python -m venv .venv
 sudo zypper refresh
 sudo zypper install -y --no-recommends python3 python3-base curl aria2 openssl patch \
     ca-certificates bsdtar 7zip erofs-utils e2fsprogs java-21-openjdk-headless
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+uv sync
 ```
 
 Python is versioned on openSUSE (`python313`, `python313-base`); the `python3`
@@ -144,8 +143,7 @@ python3 cli.py build <name> <firmware> --type <type>
 winget install --id 7zip.7zip --exact --source winget
 winget install --id aria2.aria2 --exact --source winget
 winget install --id EclipseAdoptium.Temurin.26.JDK --exact --source winget
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+uv sync
 ```
 
 </details>
@@ -155,16 +153,16 @@ python -m venv .venv
 ## Usage
 
 ```sh
-.venv/bin/python cli.py build <name> <firmware|URL> [--type <type>] [--format <lz4|lz4hc|lzma>] [--compress] [--adb-pubkey <adbkey.pub>]
-.venv/bin/python cli.py rebuild <name> [--compress]
-.venv/bin/python cli.py list
-.venv/bin/python cli.py clean
+uv run mysticgsi build <name> <firmware|URL> [--type <type>] [--format <lz4|lz4hc|lzma>] [--compress] [--adb-pubkey <adbkey.pub>]
+uv run mysticgsi rebuild <name> [--compress]
+uv run mysticgsi list
+uv run mysticgsi clean
 ```
 
 On Windows, run from the repository root:
 
 ```cmd
-.venv\Scripts\python.exe cli.py build test D:\path\to\firmware.tar
+uv run mysticgsi build test D:\path\to\firmware.tar
 ```
 
 F2FS extraction on Windows needs a local NTFS working directory that allows
@@ -175,7 +173,7 @@ case sensitivity. Use an up-to-date Python for Windows directory permissions.
 Pass the matching previous full firmware or a directory of raw partition images:
 
 ```sh
-.venv/bin/python cli.py build myrom update.zip --base-firmware previous-full-ota.zip
+uv run mysticgsi build myrom update.zip --base-firmware previous-full-ota.zip
 ```
 
 PUFFDIFF updates also need Rust/Cargo 1.83+ and `./setup_host.py --puffdiff`.
@@ -212,7 +210,7 @@ By default, an image is signed with AOSP's AVB RSA-2048 test key. You can pass `
 To keep separate system and product partitions:
 
 ```sh
-.venv/bin/python cli.py build lg firmware.kdz --no-merge --compress
+uv run mysticgsi build lg firmware.kdz --no-merge --compress
 ```
 
 This writes `*-system.img`, `*-product.img`, and images for any other partitions
@@ -227,7 +225,7 @@ The target device's kernel and fstab must support EROFS, and lzma needs
 Example:
 
 ```sh
-.venv/bin/python cli.py build raven \
+uv run mysticgsi build raven \
     https://dl.google.com/dl/android/aosp/raven-up1a.231105.003-factory-76a795d5.zip \
     --type pixel --compress
 ```
@@ -239,7 +237,7 @@ Build a local debug image with a public key from the computer that will
 connect to it:
 
 ```sh
-.venv/bin/python cli.py build pixel-debug firmware.zip --type pixel --adb-pubkey ~/.android/adbkey.pub
+uv run mysticgsi build pixel-debug firmware.zip --type pixel --adb-pubkey ~/.android/adbkey.pub
 ```
 
 This replaces `/adb_keys` in a system-as-root image, requires ADB
@@ -255,8 +253,8 @@ Without either ADB flag, MysticGSI does not override `ro.adb.secure`.
 See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ```sh
-.venv/bin/ruff check .
-.venv/bin/python -m unittest discover -s tests -v
+uv run ruff check .
+uv run python -m unittest discover -s tests -v
 ```
 
 Patch files of 50 MiB or more are stored xz-compressed (`<name>.xz`) and unpacked during builds. After adding one, run `./tools/assets.py pack` and commit the `.xz` files (or `.xz.000`, `.xz.001`, ... for split archives).  

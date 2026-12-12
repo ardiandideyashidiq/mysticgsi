@@ -8,8 +8,10 @@ import os
 import re
 import shutil
 import sys
+import time
 
 import requests
+from loguru import logger
 
 import buildlock
 import fsops
@@ -34,24 +36,99 @@ STATES = {
 }
 
 
+LOG_LEVELS = (
+    "TRACE",
+    "DEBUG",
+    "INFO",
+    "SUCCESS",
+    "WARNING",
+    "ERROR",
+    "CRITICAL",
+)
+LOG_FORMAT = (
+    "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | "
+    "{name}:{function}:{line} | [{extra[stage]} {extra[progress]}%] | "
+    "{message}"
+)
+
+
+def configure_logging(level=None, log_file=None):
+    """Configure loguru once, at the CLI entry point.
+
+    Verbose by default (DEBUG): build logs carry timestamps, the
+    originating module/function/line, and stage/progress context.
+    The JSON file sink (--log-file) keeps the same records structured.
+    """
+    level = (level or os.environ.get("MYSTICGSI_LOG_LEVEL") or "DEBUG")
+    level = level.upper()
+    if level not in LOG_LEVELS:
+        level = "DEBUG"
+    logger.remove()
+    # Defaults so {extra[...]} in LOG_FORMAT never KeyErrors on records
+    # logged without bind() (e.g. from library code or logger.catch).
+    logger.configure(extra={"stage": "-", "progress": 0})
+    logger.add(
+        sys.stderr,
+        format=LOG_FORMAT,
+        level=level,
+        diagnose=False,
+        backtrace=True,
+    )
+    if log_file:
+        logger.add(
+            log_file,
+            level=level,
+            format=LOG_FORMAT,
+            serialize=True,
+            diagnose=False,
+            backtrace=True,
+        )
+    if os.environ.get("MYSTICGSI_LOG_LEVEL", "").upper() not in (
+        "",
+        *LOG_LEVELS,
+    ):
+        logger.warning(
+            "ignoring invalid MYSTICGSI_LOG_LEVEL, using DEBUG"
+        )
+    return level
+
+
 class ConsoleLogger:
+    """RomPorter logger adapter: loguru lines plus per-stage durations."""
+
     def __init__(self):
         self.progress = 0
         self.state = ""
+        self._started = time.monotonic()
+        self._state_started = self._started
 
-    def _prefix(self):
-        return f"[{self.progress:3d}%] {self.state:<8}"
+    def _bound(self, stage=None):
+        if stage is None:
+            stage = self.state or "-"
+        return logger.bind(stage=stage, progress=self.progress)
 
     def add(self, message):
+        bound = self._bound()
         for line in str(message).rstrip("\n").split("\n"):
-            print(f"{self._prefix()} {line}", flush=True)
+            bound.info("{}", line)
 
     def set_progress(self, value):
         self.progress = value
 
     def set_state(self, state):
+        now = time.monotonic()
+        if self.state:
+            elapsed = now - self._state_started
+            self._bound().info(
+                "stage {} done in {:.2f}s", self.state, elapsed
+            )
         self.state = state
-        print(f"{self._prefix()} == {STATES.get(state, state)}", flush=True)
+        self._state_started = now
+        self._bound().info("== {}", STATES.get(state, state))
+        if state == "done":
+            self._bound().success(
+                "total elapsed {:.2f}s", now - self._started
+            )
 
 
 def safe_filename(name, fallback="download.bin"):
@@ -116,10 +193,9 @@ def append_list(wt: make.RomPorter):
 
 def fetch(url, out_dir):
     if not shutil.which("aria2c"):
-        print(
-            "aria2c not found on PATH -- install it, or pass a local file "
-            "instead of a URL.",
-            file=sys.stderr,
+        logger.error(
+            "aria2c not found on PATH -- install it, or pass a local "
+            "file instead of a URL."
         )
         return None
 
@@ -141,13 +217,13 @@ def fetch(url, out_dir):
         ]
     )
     if rc != 0 or not os.path.exists(path):
-        print(f"download failed (aria2c exited {rc})", file=sys.stderr)
+        logger.error("download failed (aria2c exited {})", rc)
         return None
     return path
 
 
 def wait_for_lock():
-    print("waiting for another build to finish...", flush=True)
+    logger.info("waiting for another build to finish...")
 
 
 def erofs_tools(erofs_format):
@@ -158,7 +234,7 @@ def cmd_build(args):
     try:
         tools.check_environment(erofs_tools(args.format))
     except (RuntimeError, OSError) as e:
-        print(e, file=sys.stderr)
+        logger.error("{}", e)
         return 1
     rom_type, _, rom_custom = args.type.partition(":")
 
@@ -169,7 +245,7 @@ def cmd_build(args):
             rom_custom or "default", "rom_custom"
         )
     except ValueError as e:
-        print(e, file=sys.stderr)
+        logger.error("{}", e)
         return 2
     wt.logger = ConsoleLogger()
     wt.debloat = not args.no_debloat
@@ -179,15 +255,14 @@ def cmd_build(args):
     wt.avb_key = args.avb_key
     wt.adb_insecure = args.adb_insecure
     if wt.adb_insecure:
-        print(
-            "Warning: unauthenticated ADB is recommended for local testing only.",
-            file=sys.stderr,
+        logger.warning(
+            "unauthenticated ADB is recommended for local testing only."
         )
     if args.adb_pubkey is not None:
         try:
             wt.adb_pubkey = read_public_key(args.adb_pubkey)
         except (OSError, ValueError) as e:
-            print(f"--adb-pubkey: {e}", file=sys.stderr)
+            logger.error("--adb-pubkey: {}", e)
             return 2
         wt.adb_pubkey_path = args.adb_pubkey
 
@@ -200,15 +275,15 @@ def cmd_build(args):
         else:
             filename = args.source
             if not os.path.exists(filename):
-                print(f"no such file: {filename}", file=sys.stderr)
+                logger.error("no such file: {}", filename)
                 return 1
 
         rc = wt.build(filename)
         if rc != 0:
-            print(f"build failed ({rc})", file=sys.stderr)
+            logger.error("build failed ({})", rc)
             return 1
         if args.compress and wt.compress_output() != 0:
-            print("compression failed", file=sys.stderr)
+            logger.error("compression failed")
             return 1
         append_list(wt)
 
@@ -228,12 +303,12 @@ def cmd_rebuild(args):
         (e for e in reversed(entries) if e.get("rom_name") == args.name), None
     )
     if entry is None:
-        print(f"no build named {args.name!r} in {GSILIST}", file=sys.stderr)
+        logger.error("no build named {!r} in {}", args.name, GSILIST)
         return 1
     try:
         tools.check_environment(erofs_tools(entry.get("format")))
     except (RuntimeError, OSError) as e:
-        print(e, file=sys.stderr)
+        logger.error("{}", e)
         return 1
 
     wt = make.RomPorter(entry["rom_name"], entry.get("variant_tag", ""))
@@ -245,10 +320,10 @@ def cmd_rebuild(args):
     with buildlock.hold(on_busy=wait_for_lock):
         system_size = wt.rebuild(entry["output_name"])
         if system_size is None:
-            print("rebuild failed", file=sys.stderr)
+            logger.error("rebuild failed")
             return 1
         if args.compress and wt.compress_output() != 0:
-            print("compression failed", file=sys.stderr)
+            logger.error("compression failed")
             return 1
         entry["output"] = make.replace_image_size(entry["output"], system_size)
         entry["output_images"] = wt.output_images
@@ -272,12 +347,12 @@ def cmd_repatch(args):
         (e for e in reversed(entries) if e.get("rom_name") == args.name), None
     )
     if entry is None:
-        print(f"no build named {args.name!r} in {GSILIST}", file=sys.stderr)
+        logger.error("no build named {!r} in {}", args.name, GSILIST)
         return 1
     try:
         tools.check_environment(erofs_tools(entry.get("format")))
     except (RuntimeError, OSError) as e:
-        print(e, file=sys.stderr)
+        logger.error("{}", e)
         return 1
 
     wt = make.RomPorter(entry["rom_name"], entry.get("variant_tag", ""))
@@ -300,28 +375,27 @@ def cmd_repatch(args):
         wt.adb_insecure = False
         wt.adb_pubkey_path = args.adb_pubkey
     if wt.adb_insecure:
-        print(
-            "Warning: unauthenticated ADB is recommended for local testing only.",
-            file=sys.stderr,
+        logger.warning(
+            "unauthenticated ADB is recommended for local testing only."
         )
     elif wt.adb_pubkey_path is not None:
         try:
             wt.adb_pubkey = read_public_key(wt.adb_pubkey_path)
         except (OSError, ValueError) as e:
-            print(
-                f"--adb-pubkey: {e}; recorded key for this build is "
+            logger.error(
+                "--adb-pubkey: {}; recorded key for this build is "
                 "unreadable, pass --adb-pubkey/--adb-insecure to override",
-                file=sys.stderr,
+                e,
             )
             return 2
 
     with buildlock.hold(on_busy=wait_for_lock):
         rc = wt.repatch()
         if rc != 0:
-            print(f"repatch failed ({rc})", file=sys.stderr)
+            logger.error("repatch failed ({})", rc)
             return 1
         if args.compress and wt.compress_output() != 0:
-            print("compression failed", file=sys.stderr)
+            logger.error("compression failed")
             return 1
         entry["rom_type"] = wt.rom_type
         entry["output"] = wt.output
@@ -415,8 +489,25 @@ def main():
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
+    log_options = argparse.ArgumentParser(add_help=False)
+    log_options.add_argument(
+        "--log-level",
+        choices=LOG_LEVELS,
+        type=str.upper,
+        default=None,
+        metavar="LEVEL",
+        help="log verbosity (default: DEBUG, or $MYSTICGSI_LOG_LEVEL)",
+    )
+    log_options.add_argument(
+        "--log-file",
+        metavar="PATH",
+        help="also write structured JSON logs to PATH",
+    )
+
     build = sub.add_parser(
-        "build", help="build a GSI from a URL or a local file"
+        "build",
+        parents=[log_options],
+        help="build a GSI from a URL or a local file",
     )
     build.add_argument(
         "name", help="short name for the build; names out/<name>/"
@@ -476,6 +567,7 @@ def main():
 
     rebuild = sub.add_parser(
         "rebuild",
+        parents=[log_options],
         help="rebuild a build's images from its (edited) trees in "
         "tmp/<name>/images",
     )
@@ -487,6 +579,7 @@ def main():
 
     repatch = sub.add_parser(
         "repatch",
+        parents=[log_options],
         help="re-run patching and imaging from the raw partition images "
         "retained in tmp/<name>/images (skips firmware extraction)",
     )
@@ -522,11 +615,15 @@ def main():
         )
     repatch.set_defaults(func=cmd_repatch)
 
-    lst = sub.add_parser("list", help=f"list builds recorded in {GSILIST}")
+    lst = sub.add_parser(
+        "list", parents=[log_options], help=f"list builds recorded in {GSILIST}"
+    )
     lst.set_defaults(func=cmd_list)
 
     clean = sub.add_parser(
-        "clean", help="remove everything under tmp/ and out/"
+        "clean",
+        parents=[log_options],
+        help="remove everything under tmp/ and out/",
     )
     clean.add_argument(
         "-y", "--yes", action="store_true", help="skip the confirmation"
@@ -534,6 +631,7 @@ def main():
     clean.set_defaults(func=cmd_clean)
 
     args = ap.parse_args()
+    configure_logging(args.log_level, args.log_file)
     return args.func(args)
 
 

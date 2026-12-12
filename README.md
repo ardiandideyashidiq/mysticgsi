@@ -160,6 +160,15 @@ uv run mysticgsi list
 uv run mysticgsi clean
 ```
 
+Build logs go to stderr via Loguru — DEBUG by default, every line with a
+timestamp, level, originating `module:function:line`, and the current
+build stage/progress. Stage transitions and each native subprocess
+(mke2fs, e2fsdroid, signing, downloads) log how long they took, so a slow
+step is visible in the output. Use `--log-level INFO` (or
+`MYSTICGSI_LOG_LEVEL`) to quieten it, and `--log-file build.jsonl` to also
+write the same records as structured JSON lines for later analysis. The
+final build summary still goes to stdout.
+
 On Windows, run from the repository root:
 
 ```cmd

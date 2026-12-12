@@ -6,11 +6,11 @@ mkfs.erofs.
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Optional
 
 import fsops
+from loguru import logger as _loguru_logger
 
 from ..config import BLOCK_SIZE
 from ..host import configure_environment, find_tool
@@ -73,17 +73,16 @@ def _fs_config_root(
 
 
 def _run_step(name, cmd, env, output_image, log) -> int:
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        log(
-            f"{name} failed with exit code {res.returncode}:\n"
-            f"{res.stdout}\n{res.stderr}"
-        )
+    # fsops.run relays the tool's stdout/stderr through loguru at DEBUG
+    # (with timing), so the lines above already show why a step failed.
+    rc = fsops.run(cmd, env=env)
+    if rc != 0:
+        log(f"{name} failed with exit code {rc}")
         try:
             os.remove(output_image)
         except OSError:
             pass
-    return res.returncode
+    return rc
 
 
 def _prepare_source(source_dir: str, mount_point: str) -> None:
@@ -173,7 +172,9 @@ def build_system_image(
     partitions use their mount_point and share contexts and fs_config tables
     from partition_dirs. Returns 0 on success.
     """
-    log = logger or print
+    log = logger or (
+        lambda message: _loguru_logger.info("{}", message)
+    )
     source_dir = Path(source_dir).resolve().as_posix()
     output_image = Path(output_image).resolve().as_posix()
 
@@ -285,7 +286,9 @@ def build_erofs_image(
     capabilities come from the same sources as build_system_image's.
     Returns 0 on success.
     """
-    log = logger or print
+    log = logger or (
+        lambda message: _loguru_logger.info("{}", message)
+    )
     source_dir = Path(source_dir).resolve().as_posix()
     output_image = Path(output_image).resolve().as_posix()
 

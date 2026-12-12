@@ -8,6 +8,8 @@ import os
 import shutil
 import tempfile
 
+from loguru import logger as _loguru_logger
+
 from .. import config
 from . import archive, postprocess
 from .formats import (
@@ -162,7 +164,9 @@ def extract_firmware(
     Extracts the partition images of any supported firmware package into
     output_dir. Returns 0 on success.
     """
-    log = logger or print
+    log = logger or (
+        lambda message: _loguru_logger.info("{}", message)
+    )
 
     if not os.path.isfile(archive_path):
         log(f"Firmware file not found: {archive_path}")

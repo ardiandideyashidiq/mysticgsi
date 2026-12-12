@@ -12,6 +12,7 @@ dependencies = [
     "brotli>=1.0.9",
     "zstandard>=0.20.0",
     "py7zr>=0.20.0",
+    "loguru>=0.8.0",
 ]
 
 [project.scripts]

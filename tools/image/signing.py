@@ -4,6 +4,7 @@ import os
 import sys
 
 from Crypto.PublicKey import RSA
+from loguru import logger as _loguru_logger
 
 import fsops
 
@@ -39,7 +40,9 @@ def sign_system_image(
     image, logger=None, key_path=None, partition_name="system"
 ):
     """Signs and verifies a staged image; returns the avbtool exit code."""
-    log = logger or print
+    log = logger or (
+        lambda message: _loguru_logger.info("{}", message)
+    )
     try:
         key, algorithm = signing_parameters(key_path)
     except (OSError, ValueError) as error:

@@ -1,8 +1,13 @@
 import glob as _glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import threading
+import time
+
+from loguru import logger
 
 from tools.host import posix
 
@@ -10,16 +15,67 @@ CHUNK = 1024 * 1024
 BLOCK = 4096
 
 
-def run(argv, *, cwd=None, stdin=None):
+def _relay_stream(stream, label):
+    # Native tools write progress bars with \r; keep only the last
+    # segment per line so relays do not flood the log with updates.
+    for raw in stream:
+        text = raw.decode("utf-8", "replace")
+        for segment in text.split("\n"):
+            if "\r" in segment:
+                segment = segment.rsplit("\r", 1)[-1]
+            segment = segment.strip()
+            if segment:
+                logger.debug("[{}] {}", label, segment)
+
+
+def run(argv, *, cwd=None, stdin=None, env=None):
+    """Run a command, relaying its stdout/stderr through loguru at DEBUG.
+
+    Returns the exit code, or 127 when the executable is not found.
+    """
     argv = [str(a) for a in argv]
     fh = open(stdin, "rb") if stdin else None
+    started = time.monotonic()
+    logger.debug("run: {}", shlex.join(argv))
     try:
-        return subprocess.run(argv, cwd=cwd, stdin=fh).returncode
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=fh,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
     except (FileNotFoundError, NotADirectoryError):
+        logger.debug(
+            "run: {} not found ({:.2f}s)",
+            argv[0] if argv else "?",
+            time.monotonic() - started,
+        )
         return 127
     finally:
         if fh:
             fh.close()
+    threads = [
+        threading.Thread(
+            target=_relay_stream, args=(proc.stdout, "stdout"), daemon=True
+        ),
+        threading.Thread(
+            target=_relay_stream, args=(proc.stderr, "stderr"), daemon=True
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    rc = proc.wait()
+    for thread in threads:
+        thread.join()
+    logger.debug(
+        "run: {} -> rc={} in {:.2f}s",
+        argv[0] if argv else "?",
+        rc,
+        time.monotonic() - started,
+    )
+    return rc
 
 
 def _allocated(st: os.stat_result):

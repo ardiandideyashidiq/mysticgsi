@@ -7,6 +7,8 @@ from typing import Optional
 import os
 import shutil
 
+from loguru import logger as _loguru_logger
+
 from .detect import detect_filesystem
 from .erofs import extract_erofs
 from .ext4 import extract_ext4
@@ -21,7 +23,9 @@ def unpack_filesystem(
     Unpacks an ext4, erofs or f2fs image into output_dir (replacing it).
     Returns 0 on success, -1 on failure.
     """
-    log = logger or print
+    log = logger or (
+        lambda message: _loguru_logger.info("{}", message)
+    )
 
     if os.path.exists(output_dir):
         shutil.rmtree(output_dir, ignore_errors=True)

@@ -10,6 +10,7 @@ from typing import ClassVar
 
 import fsops
 import tools
+from loguru import logger
 from tools.config import DEFAULT_PARTITIONS
 from tools.image.adb import install_public_key, set_auth_mode
 from tools.isa import find_cpu_features
@@ -73,7 +74,7 @@ class StubLogger:
     def set_state(self, state: str) -> None: ...
 
     def add(self, message: str) -> None:
-        print(message)
+        logger.info("{}", message)
 
 
 class RomPorter:

@@ -37,7 +37,8 @@ uv run python -m unittest discover -s tests -v
 uv run mysticgsi build <name> <firmware|URL> \
     [--type <type[:custom]>] [--base-firmware <prev-full|raw-img-dir>] \
     [--format lz4|lz4hc|lzma] [--compress] [--no-merge] [--no-debloat] \
-    [--avb-key key.pem] [--adb-pubkey k.pub | --adb-insecure]
+    [--avb-key key.pem] [--adb-pubkey k.pub | --adb-insecure] \
+    [--log-level LEVEL] [--log-file PATH]
 uv run mysticgsi rebuild <name>  # re-images edited tmp/<name>/images
 uv run mysticgsi repatch <name>  # re-patches from retained raw imgs in tmp/<name>/images (no firmware extraction)
 uv run mysticgsi list            # reads tmp/gsilist.json
@@ -47,6 +48,16 @@ uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
 - Only one build at a time: `buildlock.hold()` on `.build.lock`
   (`MYSTICGSI_LOCK` env overrides); a second build blocks. Incremental OTA
   `--base-firmware` must lie outside the build's `images/` dir.
+- All build logging is Loguru, configured once in `cli.main()`:
+  stderr sink, DEBUG by default (`--log-level` / `MYSTICGSI_LOG_LEVEL`),
+  full `time | level | module:function:line | [stage progress%]` format,
+  plus an optional serialize=True JSON file sink via `--log-file`.
+  `ConsoleLogger` binds stage/progress and logs per-stage durations on
+  `set_state()`; `fsops.run()` capture-relays native subprocess output
+  and logs argv/rc/duration at DEBUG. When logging arbitrary text through
+  Loguru always pass it as an argument (`logger.info("{}", msg)`) —
+  messages containing `{}` otherwise break formatting. Final summaries
+  and `list`/`clean` output intentionally stay plain `print` on stdout.
 - `cli.py` checks only `mke2fs`/`e2fsdroid`/`openssl` (+`mkfs.erofs` with
   `--format`) up front, preferring `tools/bin/<OS>/<arch>/` on PATH and
   `$MKE2FS`-style env overrides. Java (for the bundled Apktool JAR) is not

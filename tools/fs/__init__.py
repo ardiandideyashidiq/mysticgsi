@@ -5,9 +5,10 @@ Supports ext2/3/4, EROFS, and F2FS.
 
 from typing import Optional
 import os
-import shutil
 
 from loguru import logger as _loguru_logger
+
+import fsops
 
 from .detect import detect_filesystem
 from .erofs import extract_erofs
@@ -28,7 +29,7 @@ def unpack_filesystem(
     )
 
     if os.path.exists(output_dir):
-        shutil.rmtree(output_dir, ignore_errors=True)
+        fsops.rmrf(output_dir)
 
     if not fs_type or fs_type == "unknown":
         fs_type = detect_filesystem(image_path)
@@ -46,7 +47,7 @@ def unpack_filesystem(
     if not success or not os.path.isdir(output_dir) or not os.listdir(output_dir):
         log(f"Unpacking failed or produced empty directory: {image_path}")
         if os.path.exists(output_dir):
-            shutil.rmtree(output_dir, ignore_errors=True)
+            fsops.rmrf(output_dir)
         return -1
 
     return 0

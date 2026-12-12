@@ -4,7 +4,11 @@ import fsops
 
 from ..context import PatchContext
 from ..framework import edit_framework
-from ..tethering import apply_bpf_patches, prepare_tethering_bpf_compat
+from ..tethering import (
+    apply_bpf_patches,
+    prepare_tethering_bpf_compat,
+    prepare_tethering_jar_compat,
+)
 
 
 def get_display_name(ctx: PatchContext) -> str | None:
@@ -248,6 +252,7 @@ def _allow_init_mounton_tethering(ctx: PatchContext) -> None:
     rules = (
         "(allow init bpfloader_exec (file (mounton)))\n",
         "(allow init system_lib_file (file (mounton)))\n",
+        "(allow init system_file (file (mounton)))\n",
     )
     try:
         with open(path) as f:
@@ -295,6 +300,13 @@ def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
     prepare_tethering_bpf_compat(ctx, _A16_BPF_HEXPATCHES)
+    prepare_tethering_jar_compat(
+        ctx,
+        "javalib/service-connectivity.jar",
+        "framework/service-connectivity_spinel.jar",
+        "Landroid/net/connectivity/com/android/server/BpfNetMaps;",
+        "isAtLeast25Q2",
+    )
     _patch_netd(ctx)
     _drop_hyper_bpfloader_reboot(ctx)
     _disable_boringssl_self_test(ctx)

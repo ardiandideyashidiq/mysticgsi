@@ -1,8 +1,11 @@
 import glob
+import hashlib
 import io
 import os
+import struct
 import tempfile
 import zipfile
+import zlib
 
 import fsops
 from tools.fs.ext4 import Ext4Error, Ext4Filesystem
@@ -121,4 +124,159 @@ def prepare_tethering_bpf_compat(
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
             fsops.copy_file(src_path, dst_path)
             os.chmod(dst_path, mode)
+    return True
+
+
+def _read_uleb128(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _dex_string(buf: bytes, string_ids_off: int, idx: int) -> str:
+    off = struct.unpack_from("<I", buf, string_ids_off + idx * 4)[0]
+    _, pos = _read_uleb128(buf, off)
+    end = buf.index(0, pos)
+    return buf[pos:end].decode("utf-8", "replace")
+
+
+def patch_dex_method_return_false(
+    dex_bytes: bytes, class_desc: str, method_name: str
+) -> bytes | None:
+    """Rewrite a boolean DEX method body to `const/4 v0, 0x0; return v0`."""
+    if len(dex_bytes) < 112 or dex_bytes[:4] != b"dex\n":
+        return None
+    str_off = struct.unpack_from("<I", dex_bytes, 60)[0]
+    type_off = struct.unpack_from("<I", dex_bytes, 68)[0]
+    meth_off = struct.unpack_from("<I", dex_bytes, 92)[0]
+    cls_cnt, cls_off = struct.unpack_from("<II", dex_bytes, 96)
+
+    for i in range(cls_cnt):
+        c_idx, _, _, _, _, _, data_off, _ = struct.unpack_from(
+            "<8I", dex_bytes, cls_off + i * 32
+        )
+        t_str = struct.unpack_from("<I", dex_bytes, type_off + c_idx * 4)[0]
+        if _dex_string(dex_bytes, str_off, t_str) != class_desc:
+            continue
+        if data_off == 0:
+            return None
+        pos = data_off
+        sf, pos = _read_uleb128(dex_bytes, pos)
+        if_, pos = _read_uleb128(dex_bytes, pos)
+        dm, pos = _read_uleb128(dex_bytes, pos)
+        vm, pos = _read_uleb128(dex_bytes, pos)
+        for _ in range(sf + if_):
+            _, pos = _read_uleb128(dex_bytes, pos)
+            _, pos = _read_uleb128(dex_bytes, pos)
+        m_idx = 0
+        for j in range(dm + vm):
+            if j == dm:
+                m_idx = 0
+            diff, pos = _read_uleb128(dex_bytes, pos)
+            m_idx += diff
+            _, pos = _read_uleb128(dex_bytes, pos)
+            code_off, pos = _read_uleb128(dex_bytes, pos)
+            _, _, name_idx = struct.unpack_from(
+                "<HHI", dex_bytes, meth_off + m_idx * 8
+            )
+            if _dex_string(dex_bytes, str_off, name_idx) != method_name:
+                continue
+            if code_off == 0:
+                return None
+            insns_size = struct.unpack_from("<I", dex_bytes, code_off + 12)[0]
+            if insns_size < 2:
+                return None
+            out = bytearray(dex_bytes)
+            out[code_off + 16 : code_off + 20] = b"\x12\x00\x0f\x00"
+            out[12:32] = hashlib.sha1(out[32:]).digest()
+            struct.pack_into(
+                "<I", out, 8, zlib.adler32(out[12:]) & 0xFFFFFFFF
+            )
+            return bytes(out)
+    return None
+
+
+def patch_jar_method_return_false(
+    jar_bytes: bytes, class_desc: str, method_name: str
+) -> bytes | None:
+    """Patch classes.dex inside a JAR so class_desc->method_name returns false."""
+    src_buf = io.BytesIO(jar_bytes)
+    dst_buf = io.BytesIO()
+    patched_dex: bytes | None = None
+    with zipfile.ZipFile(src_buf, "r") as zin, zipfile.ZipFile(
+        dst_buf, "w"
+    ) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "classes.dex":
+                patched_dex = patch_dex_method_return_false(
+                    data, class_desc, method_name
+                )
+                if patched_dex is None:
+                    return None
+                data = patched_dex
+            out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            out_info.compress_type = info.compress_type
+            out_info.external_attr = info.external_attr
+            zout.writestr(out_info, data)
+    if patched_dex is None:
+        return None
+    return dst_buf.getvalue()
+
+
+def prepare_tethering_jar_compat(
+    ctx: PatchContext,
+    apex_rel: str,
+    sys_rel: str,
+    class_desc: str,
+    method_name: str,
+) -> bool:
+    """Stage a DEX-patched JAR from the ROM's tethering APEX into system/."""
+    system = ctx.system_root()
+    candidates = sorted(
+        glob.glob(os.path.join(system, "apex", "*android.tethering*.apex"))
+    )
+    if not candidates:
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="tethering_jar_") as tmp:
+        payload_img = os.path.join(tmp, "apex_payload.img")
+        if not extract_tethering_apex_payload(candidates[0], payload_img):
+            return False
+        try:
+            with Ext4Filesystem(payload_img) as ext4:
+                inode = ext4.lookup(apex_rel)
+                if not inode or not inode.is_file:
+                    ctx.log(
+                        f"tethering jar compat: {apex_rel} missing in APEX"
+                    )
+                    return False
+                raw_buf = io.BytesIO()
+                ext4.write_file(inode, raw_buf)
+        except (OSError, Ext4Error) as e:
+            ctx.log(f"tethering jar compat: cannot read APEX ({e})")
+            return False
+
+        patched = patch_jar_method_return_false(
+            raw_buf.getvalue(), class_desc, method_name
+        )
+        if patched is None:
+            ctx.log(
+                f"tethering jar compat: {class_desc}->{method_name} "
+                f"not found in {apex_rel}"
+            )
+            return False
+        tmp_jar = os.path.join(tmp, os.path.basename(sys_rel))
+        with open(tmp_jar, "wb") as f:
+            f.write(patched)
+        dst_path = os.path.join(system, sys_rel)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        fsops.copy_file(tmp_jar, dst_path)
+        os.chmod(dst_path, 0o644)
     return True

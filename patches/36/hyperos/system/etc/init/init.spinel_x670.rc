@@ -66,9 +66,11 @@ on post-fs-data && property:ro.product.vendor.device=spinel
     # reboots the device with reason bpfloader-failed.
     mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
+    mount none /system/framework/service-connectivity_spinel.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind
 
 on post-fs-data && property:ro.product.vendor.device=Infinix-X670
     write /dev/kmsg "DIAG post-fs-data"
     # Same bind-mounts for the Infinix X670 target (mt6781, kernel 4.19).
     mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
+    mount none /system/framework/service-connectivity_spinel.jar /apex/com.android.tethering/javalib/service-connectivity.jar bind

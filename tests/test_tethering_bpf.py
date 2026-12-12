@@ -6,6 +6,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
+from tools.debug.hexpatch import check_aarch64_hex
 from tools.porting import tethering
 from tools.porting.tethering import apply_bpf_patches
 from tools.porting.vendors.oplus import _LAUREL_BPF_HEXPATCHES
@@ -84,12 +85,25 @@ class ApplyBpfPatchesTests(unittest.TestCase):
 
     def test_patch_pairs_keep_length(self):
         for patch_set in (_LAUREL_BPF_HEXPATCHES, _A16_BPF_HEXPATCHES):
-            for _, (_, _, patches, _) in patch_set.items():
+            for rel, (_, _, patches, _) in patch_set.items():
                 for old_hex, new_hex in patches:
                     self.assertEqual(len(old_hex), len(new_hex))
-                    # AArch64 NOP in little-endian is 1f2003d5; d503201f
-                    # is big-endian and decodes as fnmadd s21, s30, s0, s0.
-                    self.assertNotIn("d503201f", new_hex)
+                    old_chk = check_aarch64_hex(old_hex)
+                    new_chk = check_aarch64_hex(new_hex)
+                    self.assertEqual(
+                        old_chk["warnings"], [], f"{rel} old: {old_hex}"
+                    )
+                    self.assertEqual(
+                        new_chk["warnings"], [], f"{rel} new: {new_hex}"
+                    )
+                    for insn in old_chk["instructions"] + new_chk[
+                        "instructions"
+                    ]:
+                        self.assertNotEqual(insn["decoded"], "unknown")
+                        self.assertFalse(
+                            insn["decoded"].startswith("fnmadd"),
+                            f"{rel}: BE NOP trap in {insn}",
+                        )
 
     def test_netbpfload_context_is_unique(self):
         # The bare tbz encoding occurs twice; the shipped 20-byte context
@@ -322,6 +336,10 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
                 text.count("(allow init system_lib_file (file (mounton)))"),
                 1,
             )
+            self.assertEqual(
+                text.count("(allow init system_file (file (mounton)))"),
+                1,
+            )
             self.assertTrue(text.startswith("(type init)\n"))
 
     def test_label_patched_netbpfload_is_idempotent(self):
@@ -354,6 +372,95 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
         )
         self.assertTrue(os.path.isfile(asset))
         self.assertEqual(os.path.getsize(asset), 0)
+
+    def test_patch_dex_and_jar_method_return_false(self):
+        import hashlib
+        import io
+        import struct
+        import zipfile
+        import zlib
+        from tools.porting.tethering import (
+            patch_dex_method_return_false,
+            patch_jar_method_return_false,
+        )
+
+        def _uleb(n: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        # Build a minimal valid DEX with one class and one direct method.
+        cls_s = b"LBpfNetMaps;"
+        mth_s = b"isAtLeast25Q2"
+        strs = [cls_s, mth_s]
+        buf = bytearray(112)
+        buf[:8] = b"dex\n035\x00"
+        str_data = bytearray()
+        str_offs = []
+        for s in strs:
+            str_offs.append(112 + len(str_data))
+            str_data.extend(_uleb(len(s)) + s + b"\x00")
+        buf.extend(str_data)
+        while len(buf) % 4:
+            buf.append(0)
+        str_ids_off = len(buf)
+        for off in str_offs:
+            buf.extend(struct.pack("<I", off))
+        type_ids_off = len(buf)
+        buf.extend(struct.pack("<I", 0))
+        meth_ids_off = len(buf)
+        buf.extend(struct.pack("<HHI", 0, 0, 1))
+        code_off = len(buf)
+        buf.extend(struct.pack("<HHHHII", 1, 0, 0, 0, 0, 2))
+        buf.extend(b"\x12\x10\x0f\x00")  # const/4 v0, 0x1; return v0
+        class_data_off = len(buf)
+        buf.extend(
+            _uleb(0) + _uleb(0) + _uleb(1) + _uleb(0)
+            + _uleb(0) + _uleb(0x8) + _uleb(code_off)
+        )
+        while len(buf) % 4:
+            buf.append(0)
+        cls_defs_off = len(buf)
+        buf.extend(struct.pack("<8I", 0, 0, 0, 0, 0, 0, class_data_off, 0))
+        struct.pack_into("<I", buf, 32, len(buf))
+        struct.pack_into("<I", buf, 36, 112)
+        struct.pack_into("<II", buf, 56, 2, str_ids_off)
+        struct.pack_into("<II", buf, 64, 1, type_ids_off)
+        struct.pack_into("<II", buf, 88, 1, meth_ids_off)
+        struct.pack_into("<II", buf, 96, 1, cls_defs_off)
+
+        patched_dex = patch_dex_method_return_false(
+            bytes(buf), "LBpfNetMaps;", "isAtLeast25Q2"
+        )
+        self.assertIsNotNone(patched_dex)
+        assert patched_dex is not None
+        self.assertEqual(
+            patched_dex[code_off + 16 : code_off + 20], b"\x12\x00\x0f\x00"
+        )
+        self.assertEqual(
+            patched_dex[12:32], hashlib.sha1(patched_dex[32:]).digest()
+        )
+        self.assertEqual(
+            struct.unpack_from("<I", patched_dex, 8)[0],
+            zlib.adler32(patched_dex[12:]) & 0xFFFFFFFF,
+        )
+
+        jar_in = io.BytesIO()
+        with zipfile.ZipFile(jar_in, "w") as zf:
+            zf.writestr("classes.dex", bytes(buf))
+        patched_jar = patch_jar_method_return_false(
+            jar_in.getvalue(), "LBpfNetMaps;", "isAtLeast25Q2"
+        )
+        self.assertIsNotNone(patched_jar)
+        assert patched_jar is not None
+        with zipfile.ZipFile(io.BytesIO(patched_jar), "r") as zf:
+            self.assertEqual(zf.read("classes.dex"), patched_dex)
 
 
 if __name__ == "__main__":

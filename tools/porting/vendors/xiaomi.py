@@ -349,13 +349,26 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
             "initSystemBooted",
             b"\x0e\x00",
         ),
-        # spinel has BACKLIGHT_BIT=14 (0..16383), which dims 8-bit
-        # (0..255) target panels to ~25%. Returning -1 makes
-        # LightsService fall back to standard 8-bit 0xFFRRGGBB.
+        # BrightnessSynchronizer.brightnessFloatToInt() on HyperOS returns
+        # 14-bit (14..16383), while LightsService's 8-bit fallback masks
+        # with & 0xff (wrapping across the slider). Shift >> 6 and pack
+        # 0xFFRRGGBB directly for the backlight (id == 0).
         (
             "Lcom/android/server/lights/LightsManagerImpl;",
             "brightnessToColor",
-            b"\x12\xf0\x0f\x00",
+            bytes.fromhex(
+                "39040e00"  # if-nez v4, +14
+                "e1000506"  # ushr-int/lit8 v0, v5, 6
+                "e0010010"  # shl-int/lit8 v1, v0, 16
+                "e0020008"  # shl-int/lit8 v2, v0, 8
+                "b610"      # or-int/2addr v0, v1
+                "b620"      # or-int/2addr v0, v2
+                "150100ff"  # const/high16 v1, 0xff000000
+                "b610"      # or-int/2addr v0, v1
+                "0f00"      # return v0
+                "12f0"      # const/4 v0, -1
+                "0f00"      # return v0
+            ),
         ),
     ):
         cand = patch_jar_method_insns(patched, cls_desc, method, insns)

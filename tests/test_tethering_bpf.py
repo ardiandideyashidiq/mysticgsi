@@ -221,14 +221,9 @@ class SpinelX670RcTests(unittest.TestCase):
             "boot-completed",
         ):
             self.assertIn(f'write /dev/kmsg "DIAG {stage}"', rc)
-        # Diagnostic manual netbpfload run captured to the kernel log.
-        self.assertIn("exec_start diag_bpf", rc)
-        self.assertIn("service diag_bpf", rc)
-        self.assertIn("file /dev/kmsg w", rc)
-        self.assertIn("seclabel u:r:bpfloader:s0", rc)
-        self.assertIn(
-            "/apex/com.android.tethering/bin/netbpfload", rc
-        )
+        # The manual diag_bpf run served its purpose and polluted
+        # pinned BPF state; it must stay removed.
+        self.assertNotIn("diag_bpf", rc)
 
     def test_diag_kmsg_filter_covers_init_and_boringssl(self):
         repo_root = os.path.dirname(

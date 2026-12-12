@@ -56,21 +56,7 @@ service diag_kmsg /system/bin/sh /system/bin/diag_kmsg.sh
     group root log readproc system shell
     disabled
 
-# Diagnostic: one manual run of the bind-mounted netbpfload at
-# post-fs-data, with stdio captured to the kernel log, so the exact
-# loading stage that fails on kernel 4.19 is visible in pstore. The
-# real bpfloader service (APEX rc, override) runs it again on
-# load-bpf-programs right after. Remove once that failure is fixed.
-# Options mirror the APEX service definition, plus the kmsg sink.
-service diag_bpf /apex/com.android.tethering/bin/netbpfload
-    file /dev/kmsg w
-    seclabel u:r:bpfloader:s0
-    user root
-    group root graphics network_stack net_admin net_bw_acct net_bw_stats net_raw system
-    capabilities CHOWN SYS_ADMIN NET_ADMIN
-    rlimit memlock 1073741824 1073741824
-    oneshot
-    disabled
+
 
 on post-fs-data && property:ro.product.vendor.device=spinel
     write /dev/kmsg "DIAG post-fs-data"
@@ -80,11 +66,9 @@ on post-fs-data && property:ro.product.vendor.device=spinel
     # reboots the device with reason bpfloader-failed.
     mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
-    exec_start diag_bpf
 
 on post-fs-data && property:ro.product.vendor.device=Infinix-X670
     write /dev/kmsg "DIAG post-fs-data"
     # Same bind-mounts for the Infinix X670 target (mt6781, kernel 4.19).
     mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
     mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
-    exec_start diag_bpf

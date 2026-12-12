@@ -87,6 +87,9 @@ class ApplyBpfPatchesTests(unittest.TestCase):
             for _, (_, _, patches, _) in patch_set.items():
                 for old_hex, new_hex in patches:
                     self.assertEqual(len(old_hex), len(new_hex))
+                    # AArch64 NOP in little-endian is 1f2003d5; d503201f
+                    # is big-endian and decodes as fnmadd s21, s30, s0, s0.
+                    self.assertNotIn("d503201f", new_hex)
 
     def test_netbpfload_context_is_unique(self):
         # The bare tbz encoding occurs twice; the shipped 20-byte context

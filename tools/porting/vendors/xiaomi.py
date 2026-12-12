@@ -106,18 +106,21 @@ _A16_BPF_HEXPATCHES = {
                 "e8d79f1a490800901f90007128910439",
                 "e8d79f1a490800901f9000711f2003d5",
             ),
-            # Shared failure epilogue (mov w0, #1; ret): exit 0 instead.
-            # Load failures on <5.4 kernels (no BTF) must not reboot
-            # the device via reboot_on_failure.
+            # Shared failure epilogue (mov w0, #1; ret): jump to the
+            # "done" path (0xda68) which sets bpf.progs_loaded=1 and
+            # returns 0. Load failures on <5.4 kernels (no BTF) must
+            # not reboot via reboot_on_failure, and netd/GpuWork/GpuMem
+            # block forever if bpf.progs_loaded remains unset.
             (
                 "c0008052191c009420008052681740f9",
-                "c0008052191c009400008052681740f9",
+                "c0008052191c0094b6feff17681740f9",
             ),
             # Critical-failure path: sleep(20) then return 2. Skip the
-            # sleep and exit 0; the banner logs stay.
+            # sleep and jump to the shared epilogue above (0xdf90 ->
+            # sets bpf.progs_loaded=1 and returns 0); banner logs stay.
             (
                 "80028052d11b009440008052d8feff17",
-                "1f2003d51f2003d500008052d8feff17",
+                "1f2003d51f2003d500008052d7feff17",
             ),
             # Transfer-of-control execve calls (uprobestatsbpfload,
             # then platform /system/bin/bpfloader): NOP both so this
@@ -126,11 +129,11 @@ _A16_BPF_HEXPATCHES = {
             # cannot load CO-RE programs without kernel BTF.
             (
                 "e1830291e02b803def1a0094a2ffffb0",
-                "e1830291e02b803dd503201fa2ffffb0",
+                "e1830291e02b803d1f2003d5a2ffffb0",
             ),
             (
                 "e21f40f9e1830291e00314aae02b803de01a00940b1a0094",
-                "e21f40f9e1830291e00314aae02b803dd503201f0b1a0094",
+                "e21f40f9e1830291e00314aae02b803d1f2003d50b1a0094",
             ),
         ),
         None,

@@ -1,0 +1,16 @@
+# Kernel 4.19 device-specific fixes. Strictly gated on vendor device so
+# other GSI targets are unaffected: spinel is the donor (Xiaomi Redmi
+# Note 15 4G), Infinix-X670 is the target this build is flashed on.
+
+on post-fs-data && property:ro.product.vendor.device=spinel
+    # Bind-mount kernel 4.19-compatible tethering APEX binaries before
+    # trigger load-bpf-programs runs stock bpfloader -> netbpfload, which
+    # otherwise fails its "Android 25Q2 requires kernel 5.4" check and
+    # reboots the device with reason bpfloader-failed.
+    mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
+    mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
+
+on post-fs-data && property:ro.product.vendor.device=Infinix-X670
+    # Same bind-mounts for the Infinix X670 target (mt6781, kernel 4.19).
+    mount none /system/bin/netbpfload_spinel /apex/com.android.tethering/bin/netbpfload bind
+    mount none /system/lib64/libnetd_updatable_spinel.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind

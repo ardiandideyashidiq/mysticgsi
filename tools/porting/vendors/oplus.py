@@ -1,16 +1,12 @@
-import glob
-import io
 import os
 import re
-import tempfile
-import zipfile
 
 import fsops
-from tools.fs.ext4 import Ext4Error, Ext4Filesystem
 
 from ..binary import hexpatch, patch_elf_symbol
 from ..context import PatchContext
 from ..framework import edit_framework
+from ..tethering import prepare_tethering_bpf_compat
 
 # OnePlus 15 (24863) hardware-specific overlays and feature flags that break
 # display geometry, haptics, or VRR on generic GSI target devices.
@@ -253,71 +249,8 @@ _LAUREL_BPF_HEXPATCHES = {
 }
 
 
-def _extract_tethering_apex_payload(apex_path: str, out_img: str) -> bool:
-    try:
-        with zipfile.ZipFile(apex_path, "r") as zf:
-            names = set(zf.namelist())
-            if "apex_payload.img" in names:
-                with zf.open("apex_payload.img") as src, open(out_img, "wb") as dst:
-                    dst.write(src.read())
-                return True
-            if "original_apex" in names:
-                with zipfile.ZipFile(io.BytesIO(zf.read("original_apex")), "r") as inner:
-                    if "apex_payload.img" not in inner.namelist():
-                        return False
-                    with inner.open("apex_payload.img") as src, open(out_img, "wb") as dst:
-                        dst.write(src.read())
-                    return True
-    except (OSError, zipfile.BadZipFile):
-        return False
-    return False
-
-
 def _prepare_laurel_bpf_compat(ctx: PatchContext) -> None:
-    system = ctx.system_root()
-    apex_dir = os.path.join(system, "apex")
-    candidates = sorted(
-        glob.glob(os.path.join(apex_dir, "*android.tethering*.apex"))
-    )
-    if not candidates:
-        return
-
-    with tempfile.TemporaryDirectory(prefix="tethering_bpf_") as tmp:
-        payload_img = os.path.join(tmp, "apex_payload.img")
-        if not _extract_tethering_apex_payload(candidates[0], payload_img):
-            return
-
-        staged: list[tuple[str, str, int]] = []
-        try:
-            with Ext4Filesystem(payload_img) as ext4:
-                for apex_rel, (sys_rel, mode, patches, stub_sym) in (
-                    _LAUREL_BPF_HEXPATCHES.items()
-                ):
-                    inode = ext4.lookup(apex_rel)
-                    if not inode or not inode.is_file:
-                        return
-                    tmp_bin = os.path.join(tmp, os.path.basename(sys_rel))
-                    with open(tmp_bin, "wb") as out_f:
-                        ext4.write_file(inode, out_f)
-                    with open(tmp_bin, "rb") as chk_f:
-                        raw = chk_f.read()
-                    for old_hex, _ in patches:
-                        if bytes.fromhex(old_hex) not in raw:
-                            return
-                    for old_hex, new_hex in patches:
-                        hexpatch(ctx, tmp_bin, old_hex, new_hex)
-                    if stub_sym and not patch_elf_symbol(
-                        ctx, tmp_bin, stub_sym, "00008052c0035fd6"
-                    ):
-                        return
-                    staged.append((tmp_bin, os.path.join(system, sys_rel), mode))
-        except (OSError, Ext4Error):
-            return
-
-        for src_path, dst_path, mode in staged:
-            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            fsops.copy_file(src_path, dst_path)
-            os.chmod(dst_path, mode)
+    prepare_tethering_bpf_compat(ctx, _LAUREL_BPF_HEXPATCHES)
 
 
 def _clean_multimedia_daemon_list(ctx: PatchContext) -> None:

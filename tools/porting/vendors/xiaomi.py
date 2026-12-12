@@ -4,6 +4,7 @@ import fsops
 
 from ..context import PatchContext
 from ..framework import edit_framework
+from ..tethering import prepare_tethering_bpf_compat
 
 
 def get_display_name(ctx: PatchContext) -> str | None:
@@ -63,6 +64,53 @@ def patch(ctx: PatchContext) -> None:
                 os.path.join(system, "build.prop"),
                 "\nro.miui.product.home=com.mi.android.globallauncher",
             )
+
+
+# Android 16 (25Q2) tethering APEX requires kernel >= 5.4, but the
+# spinel donor (Xiaomi Redmi Note 15 4G) and its Infinix X670 target
+# ship 4.19 vendor kernels. netbpfload then exits before loading any
+# BPF programs and init reboots with reason bpfloader-failed. Generated
+# at build time from the ROM's own tethering APEX and bind-mounted only
+# on ro.product.vendor.device=spinel/Infinix-X670 via init.spinel_x670.rc
+# so newer-kernel GSI targets remain untouched. Only
+# the failing 25Q2 version-gate branches are NOPed; every real BPF/BTF
+# check stays intact, and 4.19 already passes the lower version tiers.
+_A16_BPF_HEXPATCHES = {
+    "bin/netbpfload": (
+        "bin/netbpfload_spinel",
+        0o755,
+        (
+            # "Android 25Q2 requires kernel 5.4." gate: helper(5, 4) call
+            # followed by tbz w0, #0, <log error & return 1>. The 20-byte
+            # context is required: the bare tbz encoding occurs twice.
+            (
+                "a000805281008052e2031f2a94060094e0160036",
+                "a000805281008052e2031f2a940600941f2003d5",
+            ),
+        ),
+        None,
+    ),
+    "lib64/libnetd_updatable.so": (
+        "lib64/libnetd_updatable_spinel.so",
+        0o644,
+        (
+            # "25Q2+ platform with kernel version < 5.4.0 is unsupported"
+            # gate: packed kernel-version cmp against the 5.3.255
+            # threshold, then b.ls <build error Status>.
+            (
+                "687a40b909c37e111f01096be9430054",
+                "687a40b909c37e111f01096b1f2003d5",
+            ),
+        ),
+        None,
+    ),
+}
+
+
+def after_rom_patches(ctx: PatchContext) -> None:
+    if not ctx.is_android_at_least(16):
+        return
+    prepare_tethering_bpf_compat(ctx, _A16_BPF_HEXPATCHES)
 
 
 def patch_frameworks(ctx: PatchContext) -> None:

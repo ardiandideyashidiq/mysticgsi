@@ -1,0 +1,208 @@
+"""Tests for tethering APEX BPF compat staging."""
+
+import os
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import patch
+
+from tools.porting import tethering
+from tools.porting.tethering import apply_bpf_patches
+from tools.porting.vendors.oplus import _LAUREL_BPF_HEXPATCHES
+from tools.porting.vendors.xiaomi import _A16_BPF_HEXPATCHES
+
+
+class FakeInode:
+    is_file = True
+
+    def __init__(self, data):
+        self.data = data
+
+
+class FakeExt4:
+    """Minimal Ext4Filesystem stand-in serving canned file contents."""
+
+    files = {}
+
+    def __init__(self, path):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def lookup(self, path):
+        if path not in self.files:
+            return None
+        return FakeInode(self.files[path])
+
+    def write_file(self, inode, out_f):
+        out_f.write(inode.data)
+
+
+class FakeContext:
+    def __init__(self, system_root):
+        self._system_root = system_root
+        self.messages = []
+
+    def system_root(self):
+        return self._system_root
+
+    def log(self, message):
+        self.messages.append(message)
+
+
+def _pattern_buffer(patch_set):
+    """Buffer embedding every old pattern of a patch set once."""
+    files = {}
+    for apex_rel, (_, _, patches, _) in patch_set.items():
+        data = b"\x00" * 64
+        for old_hex, _ in patches:
+            data += bytes.fromhex(old_hex) + b"\x00" * 16
+        files[apex_rel] = data
+    return files
+
+
+class ApplyBpfPatchesTests(unittest.TestCase):
+    def test_patches_all_patterns(self):
+        patches = (("00112233", "deadbeef"), ("44556677", "cafebabe"))
+        data = b"xx" + bytes.fromhex(patches[0][0]) + b"yy"
+        data += bytes.fromhex(patches[1][0])
+        patched = apply_bpf_patches(data, patches)
+        self.assertIsNotNone(patched)
+        self.assertNotIn(bytes.fromhex(patches[0][0]), patched)
+        self.assertIn(bytes.fromhex(patches[0][1]), patched)
+        self.assertIn(bytes.fromhex(patches[1][1]), patched)
+
+    def test_missing_pattern_returns_none(self):
+        patches = (("00112233", "deadbeef"),)
+        self.assertIsNone(apply_bpf_patches(b"no pattern", patches))
+
+    def test_patch_pairs_keep_length(self):
+        for patch_set in (_LAUREL_BPF_HEXPATCHES, _A16_BPF_HEXPATCHES):
+            for _, (_, _, patches, _) in patch_set.items():
+                for old_hex, new_hex in patches:
+                    self.assertEqual(len(old_hex), len(new_hex))
+
+    def test_netbpfload_context_is_unique(self):
+        # The bare tbz encoding occurs twice; the shipped 20-byte context
+        # must match exactly once so only the 25Q2 gate is NOPed.
+        _, _, patches, _ = _A16_BPF_HEXPATCHES["bin/netbpfload"]
+        old_hex, new_hex = patches[0]
+        bare_tbz = bytes.fromhex(old_hex)[-4:]
+        data = bare_tbz + bytes.fromhex(old_hex)
+        patched = apply_bpf_patches(data, patches)
+        self.assertIsNotNone(patched)
+        self.assertNotIn(bytes.fromhex(old_hex), patched)
+        self.assertIn(bytes.fromhex(new_hex), patched)
+        self.assertEqual(patched.count(bare_tbz), 1)
+
+
+class PrepareTetheringBpfCompatTests(unittest.TestCase):
+    def _write_apex(self, system_root, payload=b"not an ext4 image"):
+        apex_dir = os.path.join(system_root, "apex")
+        os.makedirs(apex_dir, exist_ok=True)
+        apex_path = os.path.join(
+            apex_dir, "com.google.android.tethering.apex"
+        )
+        with zipfile.ZipFile(apex_path, "w") as zf:
+            zf.writestr("apex_payload.img", payload)
+        return apex_path
+
+    def test_no_apex_stages_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = FakeContext(tmp)
+            self.assertFalse(
+                tethering.prepare_tethering_bpf_compat(
+                    ctx, _A16_BPF_HEXPATCHES
+                )
+            )
+
+    def test_unreadable_apex_stages_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_apex(tmp)
+            ctx = FakeContext(tmp)
+            self.assertFalse(
+                tethering.prepare_tethering_bpf_compat(
+                    ctx, _A16_BPF_HEXPATCHES
+                )
+            )
+            self.assertTrue(ctx.messages)
+
+    def test_pattern_mismatch_stages_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_apex(tmp, payload=b"payload")
+            FakeExt4.files = {
+                rel: b"unexpected contents"
+                for rel in _A16_BPF_HEXPATCHES
+            }
+            ctx = FakeContext(tmp)
+            try:
+                with patch.object(
+                    tethering, "Ext4Filesystem", FakeExt4
+                ):
+                    self.assertFalse(
+                        tethering.prepare_tethering_bpf_compat(
+                            ctx, _A16_BPF_HEXPATCHES
+                        )
+                    )
+            finally:
+                FakeExt4.files = {}
+            self.assertFalse(
+                os.path.exists(os.path.join(tmp, "bin/netbpfload_spinel"))
+            )
+
+    def test_matching_apex_stages_patched_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_apex(tmp, payload=b"payload")
+            FakeExt4.files = _pattern_buffer(_A16_BPF_HEXPATCHES)
+            ctx = FakeContext(tmp)
+            try:
+                with patch.object(
+                    tethering, "Ext4Filesystem", FakeExt4
+                ):
+                    self.assertTrue(
+                        tethering.prepare_tethering_bpf_compat(
+                            ctx, _A16_BPF_HEXPATCHES
+                        )
+                    )
+            finally:
+                FakeExt4.files = {}
+            for apex_rel, (sys_rel, mode, patches, _) in (
+                _A16_BPF_HEXPATCHES.items()
+            ):
+                staged = os.path.join(tmp, sys_rel)
+                self.assertTrue(os.path.isfile(staged), staged)
+                self.assertEqual(os.stat(staged).st_mode & 0o777, mode)
+                with open(staged, "rb") as f:
+                    data = f.read()
+                for old_hex, new_hex in patches:
+                    self.assertNotIn(bytes.fromhex(old_hex), data)
+                    self.assertIn(bytes.fromhex(new_hex), data)
+
+
+class SpinelX670RcTests(unittest.TestCase):
+    def test_rc_gates_both_donor_and_target(self):
+        # spinel is the donor device; the build is flashed on Infinix
+        # X670, whose vendor device prop differs and must also match.
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
+        )
+        rc_path = os.path.join(
+            repo_root,
+            "patches/36/hyperos/system/etc/init/init.spinel_x670.rc",
+        )
+        with open(rc_path) as f:
+            rc = f.read()
+        for device in ("spinel", "Infinix-X670"):
+            self.assertIn(
+                f"property:ro.product.vendor.device={device}", rc
+            )
+        self.assertIn("/system/bin/netbpfload_spinel", rc)
+        self.assertIn("libnetd_updatable_spinel.so", rc)
+
+
+if __name__ == "__main__":
+    unittest.main()

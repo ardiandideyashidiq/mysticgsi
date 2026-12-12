@@ -12,6 +12,7 @@ import fsops
 import tools
 from loguru import logger
 from tools.config import DEFAULT_PARTITIONS
+from tools.fs.fuse import FuseOverlaySession, can_use_fuse
 from tools.image.adb import install_public_key, set_auth_mode
 from tools.isa import find_cpu_features
 from tools.porting import naming
@@ -91,6 +92,7 @@ class RomPorter:
         )
         # Partition -> {path in its image: SELinux label}.
         self.stock_labels: dict[str, dict[str, str]] = {}
+        self._fuse: FuseOverlaySession | None = None
         self.rom_name = safe_name(rom_name, "rom_name")
         self.rom_type = "auto"
         self.variant_tag = variant_tag
@@ -152,15 +154,18 @@ class RomPorter:
             self.log("Extracting firmware failed. Check logs.")
             return -1
 
-        self.logger.set_progress(30)
-        self.logger.set_state("unpack")
+        try:
+            self.logger.set_progress(30)
+            self.logger.set_state("unpack")
 
-        res = self._unpack_partitions()
-        if res != 0:
-            self.log("Unpacking images failed. Check logs.")
-            return -1
+            res = self._unpack_partitions()
+            if res != 0:
+                self.log("Unpacking images failed. Check logs.")
+                return -1
 
-        return self._patch_prepare_image()
+            return self._patch_prepare_image()
+        finally:
+            self._cleanup_fuse()
 
     def _patch_prepare_image(self) -> int:
         """Patch, prepare and image stages shared by build and repatch."""
@@ -230,19 +235,36 @@ class RomPorter:
             return -1
         self.image_files = retained
 
-        self.logger.set_progress(30)
-        self.logger.set_state("unpack")
-        self.log(f"Repatching from retained images in {self.images_dir}")
+        try:
+            self.logger.set_progress(30)
+            self.logger.set_state("unpack")
+            self.log(f"Repatching from retained images in {self.images_dir}")
 
-        res = self._unpack_partitions()
-        if res != 0:
-            self.log("Unpacking images failed. Check logs.")
-            return -1
-        return self._patch_prepare_image()
+            res = self._unpack_partitions()
+            if res != 0:
+                self.log("Unpacking images failed. Check logs.")
+                return -1
+            return self._patch_prepare_image()
+        finally:
+            self._cleanup_fuse()
+
+    def _cleanup_fuse(self) -> None:
+        if self._fuse is not None:
+            self._fuse.cleanup()
+            self._fuse = None
 
     def _unpack_image(self, name: str, path: str, out: str) -> int:
         fs = tools.detect_filesystem(path)
         self.log(f"Unpacking {name} ({fs})")
+        if (
+            fs == "erofs"
+            and self._fuse is not None
+            and self._fuse.mount_erofs(name, path, out)
+        ):
+            labels = tools.read_labels(path, fs, logger=self.log)
+            if labels is not None:
+                self.stock_labels[name] = labels
+            return 0
         rc = tools.unpack_filesystem(path, out, fs_type=fs, logger=self.log)
         if rc != 0:
             return -1
@@ -252,11 +274,14 @@ class RomPorter:
         return 0
 
     def _unpack_partitions(self) -> int:
+        self._cleanup_fuse()
         self.partition_dirs.clear()
         self.stock_labels.clear()
         if "system" not in self.image_files:
             self.log("Firmware contains no system image")
             return -1
+        if can_use_fuse() and self.images_dir:
+            self._fuse = FuseOverlaySession(self.images_dir)
         for name, path in self.image_files.items():
             out = os.path.join(self.images_dir, name)
             if self._unpack_image(name, path, out) != 0:
@@ -397,48 +422,66 @@ class RomPorter:
         # Partition -> where its root ended up in the system tree.
         placements = {}
 
+        fuse_targets: dict[str, str] = {}
+        fallback_copies: list[tuple[str, str, bool]] = []
+
         for i in self.image_files:
             if i in ("system", "vendor", "odm"):
                 continue
             if i == "mi_ext" and self.rom_type != "hyperos":
                 continue
 
-            try:
-                if self.partition_dirs[i] in (
-                    f"{system_dir}/system/{i}",
-                    f"{system_dir}/{i}",
-                ):
-                    continue
+            if self.partition_dirs[i] in (
+                f"{system_dir}/system/{i}",
+                f"{system_dir}/{i}",
+            ):
+                continue
 
-                if self.no_merge:
-                    self.image_partitions.append(i)
-                    continue
+            if self.no_merge:
+                self.image_partitions.append(i)
+                continue
 
-                if self.rom_type not in (
-                    "miui",
-                    "hyperos",
-                    "joyui",
-                    "itel",
-                    "nothing",
-                ) and i in ("system_ext", "product"):
-                    fsops.rmrf(f"{system_dir}/system/{i}")
-                    fsops.rmrf(f"{system_dir}/{i}")
-                    fsops.cp_r(
-                        f"{self.partition_dirs[i]}",
-                        f"{system_dir}/system/{i}/",
-                    )
-                    fsops.symlink(f"/system/{i}", f"{system_dir}/{i}")
-                    placements[i] = f"/system/{i}"
-                else:
-                    fsops.rmrf(f"{system_dir}/{i}")
-                    fsops.cp_r(
-                        f"{self.partition_dirs[i]}", f"{system_dir}/{i}"
-                    )
-                    placements[i] = f"/{i}"
-            except Exception:
-                traceback.print_exc()
+            if self.rom_type not in (
+                "miui",
+                "hyperos",
+                "joyui",
+                "itel",
+                "nothing",
+            ) and i in ("system_ext", "product"):
+                placements[i] = f"/system/{i}"
+                fuse_targets[i] = f"system/{i}"
+                fallback_copies.append((i, f"{system_dir}/system/{i}", True))
+            else:
+                placements[i] = f"/{i}"
+                fuse_targets[i] = i
+                fallback_copies.append((i, f"{system_dir}/{i}", False))
 
-                return -1
+        used_fuse_merge = False
+        if (
+            fuse_targets
+            and self._fuse is not None
+            and self._fuse.merge_into_system(system_dir, fuse_targets)
+        ):
+            used_fuse_merge = True
+
+        if not used_fuse_merge:
+            for i, target_dir, link_root in fallback_copies:
+                try:
+                    if link_root:
+                        fsops.rmrf(target_dir)
+                        fsops.rmrf(f"{system_dir}/{i}")
+                        fsops.cp_r(
+                            f"{self.partition_dirs[i]}",
+                            f"{target_dir}/",
+                        )
+                        fsops.symlink(f"/system/{i}", f"{system_dir}/{i}")
+                    else:
+                        fsops.rmrf(target_dir)
+                        fsops.cp_r(f"{self.partition_dirs[i]}", target_dir)
+                except Exception:
+                    traceback.print_exc()
+
+                    return -1
 
         if self.adb_pubkey is not None or self.adb_insecure:
             try:

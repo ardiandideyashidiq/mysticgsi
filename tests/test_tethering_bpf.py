@@ -296,6 +296,28 @@ class XiaomiLegacyKernelPatchTests(unittest.TestCase):
             self.assertNotIn("boringssl-self-check-failed", text)
             self.assertIn("stdio_to_kmsg", text)
 
+    def test_allow_init_mounton_tethering_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_dir = os.path.join(tmp, "etc/selinux")
+            os.makedirs(policy_dir)
+            path = os.path.join(policy_dir, "plat_sepolicy.cil")
+            with open(path, "w") as f:
+                f.write("(type init)\n(type bpfloader_exec)\n")
+            ctx = FakeContext(tmp)
+            xiaomi._allow_init_mounton_tethering(ctx)
+            xiaomi._allow_init_mounton_tethering(ctx)
+            with open(path) as f:
+                text = f.read()
+            self.assertEqual(
+                text.count("(allow init bpfloader_exec (file (mounton)))"),
+                1,
+            )
+            self.assertEqual(
+                text.count("(allow init system_lib_file (file (mounton)))"),
+                1,
+            )
+            self.assertTrue(text.startswith("(type init)\n"))
+
     def test_genfs_202404_cil_asset_is_empty(self):
         repo_root = os.path.dirname(
             os.path.dirname(os.path.abspath(__file__))

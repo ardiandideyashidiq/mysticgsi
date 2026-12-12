@@ -206,6 +206,38 @@ def _disable_boringssl_self_test(ctx: PatchContext) -> None:
         ctx.log(f"Removed {removed} BoringSSL self-test gate line(s)")
 
 
+def _allow_init_mounton_tethering(ctx: PatchContext) -> None:
+    # init.spinel_x670.rc bind-mounts the patched tethering binaries
+    # over the APEX copies at post-fs-data, but init may not mounton
+    # the APEX target labels (bpfloader_exec, system_lib_file), so
+    # stock netbpfload ran and rebooted the device with
+    # bpfloader-failed. Grant init mounton on exactly those two
+    # target types; no neverallow restricts init mounton.
+    path = os.path.join(
+        ctx.system_root(), "etc/selinux/plat_sepolicy.cil"
+    )
+    rules = (
+        "(allow init bpfloader_exec (file (mounton)))\n",
+        "(allow init system_lib_file (file (mounton)))\n",
+    )
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError as e:
+        ctx.log(f"tethering mounton policy: cannot read {path} ({e})")
+        return
+    missing = [rule for rule in rules if rule.strip() not in text]
+    if not missing:
+        return
+    if not text.endswith("\n"):
+        text += "\n"
+    with open(path, "w") as f:
+        f.write(text + "".join(missing))
+    ctx.log(
+        f"Added {len(missing)} init mounton rule(s) for tethering APEX"
+    )
+
+
 def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
@@ -213,6 +245,7 @@ def after_rom_patches(ctx: PatchContext) -> None:
     _patch_netd(ctx)
     _drop_hyper_bpfloader_reboot(ctx)
     _disable_boringssl_self_test(ctx)
+    _allow_init_mounton_tethering(ctx)
 
 
 def patch_frameworks(ctx: PatchContext) -> None:

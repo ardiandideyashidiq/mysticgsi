@@ -9,6 +9,7 @@ from unittest.mock import patch
 from tools.porting import tethering
 from tools.porting.tethering import apply_bpf_patches
 from tools.porting.vendors.oplus import _LAUREL_BPF_HEXPATCHES
+from tools.porting.vendors import xiaomi
 from tools.porting.vendors.xiaomi import _A16_BPF_HEXPATCHES
 
 
@@ -43,8 +44,9 @@ class FakeExt4:
 
 
 class FakeContext:
-    def __init__(self, system_root):
+    def __init__(self, system_root, partition_dirs=None):
         self._system_root = system_root
+        self.partition_dirs = partition_dirs or {}
         self.messages = []
 
     def system_root(self):
@@ -93,7 +95,7 @@ class ApplyBpfPatchesTests(unittest.TestCase):
         old_hex, new_hex = patches[0]
         bare_tbz = bytes.fromhex(old_hex)[-4:]
         data = bare_tbz + bytes.fromhex(old_hex)
-        patched = apply_bpf_patches(data, patches)
+        patched = apply_bpf_patches(data, patches[:1])
         self.assertIsNotNone(patched)
         self.assertNotIn(bytes.fromhex(old_hex), patched)
         self.assertIn(bytes.fromhex(new_hex), patched)
@@ -202,6 +204,51 @@ class SpinelX670RcTests(unittest.TestCase):
             )
         self.assertIn("/system/bin/netbpfload_spinel", rc)
         self.assertIn("libnetd_updatable_spinel.so", rc)
+
+
+class XiaomiLegacyKernelPatchTests(unittest.TestCase):
+    def test_patch_netd_nops_exit_after_failed_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            path = os.path.join(bin_dir, "netd")
+            old_hex, new_hex = xiaomi._NETD_HEXPATCHES[0]
+            self.assertEqual(len(old_hex), len(new_hex))
+            with open(path, "wb") as f:
+                f.write(b"\x00" * 32 + bytes.fromhex(old_hex) + b"\x00" * 32)
+            xiaomi._patch_netd(FakeContext(tmp))
+            with open(path, "rb") as f:
+                data = f.read()
+            self.assertNotIn(bytes.fromhex(old_hex), data)
+            self.assertIn(bytes.fromhex(new_hex), data)
+
+    def test_drop_hyper_bpfloader_reboot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc_dir = os.path.join(tmp, "etc/init")
+            os.makedirs(rc_dir)
+            path = os.path.join(rc_dir, "hyper_bpfloader.rc")
+            with open(path, "w") as f:
+                f.write("service hyper_bpfloader /x\n")
+                f.write("    reboot_on_failure reboot,hyper-bpfloader-failed\n")
+                f.write("    oneshot\n")
+            ctx = FakeContext(tmp, {"system_ext": tmp})
+            xiaomi._drop_hyper_bpfloader_reboot(ctx)
+            with open(path) as f:
+                text = f.read()
+            self.assertNotIn("reboot_on_failure", text)
+            self.assertIn("oneshot", text)
+
+    def test_genfs_202404_cil_asset_is_empty(self):
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))
+        )
+        asset = os.path.join(
+            repo_root,
+            "patches/36/hyperos/system/etc/selinux/"
+            "plat_sepolicy_genfs_202404.cil",
+        )
+        self.assertTrue(os.path.isfile(asset))
+        self.assertEqual(os.path.getsize(asset), 0)
 
 
 if __name__ == "__main__":

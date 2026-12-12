@@ -4,7 +4,7 @@ import fsops
 
 from ..context import PatchContext
 from ..framework import edit_framework
-from ..tethering import prepare_tethering_bpf_compat
+from ..tethering import apply_bpf_patches, prepare_tethering_bpf_compat
 
 
 def get_display_name(ctx: PatchContext) -> str | None:
@@ -75,6 +75,11 @@ def patch(ctx: PatchContext) -> None:
 # so newer-kernel GSI targets remain untouched. Only
 # the failing 25Q2 version-gate branches are NOPed; every real BPF/BTF
 # check stays intact, and 4.19 already passes the lower version tiers.
+# The isAtLeast25Q2 flag stores are also NOPed (flag stays false, as in
+# upstream's gate on kernel>=5.4) so downstream 25Q2-only feature paths
+# are skipped instead of merely bypassing the early returns, and
+# non-optional BPF program load failures continue instead of failing
+# the whole loader (fuck-bpf Connectivity 0011/0015 equivalents).
 _A16_BPF_HEXPATCHES = {
     "bin/netbpfload": (
         "bin/netbpfload_spinel",
@@ -86,6 +91,20 @@ _A16_BPF_HEXPATCHES = {
             (
                 "a000805281008052e2031f2a94060094e0160036",
                 "a000805281008052e2031f2a940600941f2003d5",
+            ),
+            # Non-optional program load failure: after the error log,
+            # tbz w8, #31, <continue loop> falls through to recording a
+            # fatal result. Make it unconditional so loading continues,
+            # like the optional-program path.
+            (
+                "c0008052e1031baaa2ffffd042b020915b20009468024bb848c5ff36",
+                "c0008052e1031baaa2ffffd042b020915b20009468024bb82afeff17",
+            ),
+            # isAtLeast25Q2 flag store (api>35): NOP so the flag stays
+            # false on <5.4 kernels and 25Q2-only paths are skipped.
+            (
+                "e8d79f1a490800901f90007128910439",
+                "e8d79f1a490800901f9000711f2003d5",
             ),
         ),
         None,
@@ -101,16 +120,64 @@ _A16_BPF_HEXPATCHES = {
                 "687a40b909c37e111f01096be9430054",
                 "687a40b909c37e111f01096b1f2003d5",
             ),
+            # isAtLeast25Q2 flag store (api>35): NOP, as in netbpfload.
+            (
+                "1f8c007128d1013969000090e8d79f1a28a10139",
+                "1f8c007128d1013969000090e8d79f1a1f2003d5",
+            ),
         ),
         None,
     ),
 }
 
 
+# netd: after logging "libnetd_updatable_init failed" it calls exit(1).
+# On <5.4 kernels the updatable init fails its version gates, so netd
+# must stay up without it instead of dying (fuck-bpf netd 0002).
+_NETD_HEXPATCHES = (
+    (
+        "c0008052ac000194200080524a030194",
+        "c0008052ac000194200080521f2003d5",
+    ),
+)
+
+
+def _patch_netd(ctx: PatchContext) -> None:
+    path = os.path.join(ctx.system_root(), "bin", "netd")
+    try:
+        with open(path, "rb") as f:
+            patched = apply_bpf_patches(f.read(), _NETD_HEXPATCHES)
+    except OSError as e:
+        ctx.log(f"netd patch: cannot read {path} ({e})")
+        return
+    if patched is None:
+        ctx.log("netd patch: exit(1) pattern not found, skipping")
+        return
+    with open(path, "wb") as f:
+        f.write(patched)
+
+
+def _drop_hyper_bpfloader_reboot(ctx: PatchContext) -> None:
+    # Xiaomi's loader has no hard kernel gate, but any load failure on
+    # <5.4 kernels (CO-RE/BTF, ringbuf objects) must not reboot the
+    # device (fuck-bpf Connectivity 0016 equivalent for hyper loader).
+    system_ext = ctx.partition_dirs.get("system_ext")
+    if not system_ext:
+        return
+    removed = fsops.drop_lines(
+        os.path.join(system_ext, "etc/init/hyper_bpfloader.rc"),
+        r"reboot_on_failure reboot,hyper-bpfloader-failed",
+    )
+    if removed:
+        ctx.log("Removed hyper-bpfloader-failed reboot_on_failure")
+
+
 def after_rom_patches(ctx: PatchContext) -> None:
     if not ctx.is_android_at_least(16):
         return
     prepare_tethering_bpf_compat(ctx, _A16_BPF_HEXPATCHES)
+    _patch_netd(ctx)
+    _drop_hyper_bpfloader_reboot(ctx)
 
 
 def patch_frameworks(ctx: PatchContext) -> None:

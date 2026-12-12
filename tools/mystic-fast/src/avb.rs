@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use memmap2::MmapOptions;
 use rayon::prelude::*;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
@@ -11,7 +12,6 @@ use sha2::{Digest, Sha256};
 
 const BLOCK_SIZE: usize = 4096;
 const DIGEST_SIZE: usize = 32;
-const CHUNK_BLOCKS: usize = 2048; // 8 MiB read buffer
 
 const AVB_FOOTER_MAGIC: &[u8; 4] = b"AVBf";
 const AVB_FOOTER_SIZE: usize = 64;
@@ -113,7 +113,7 @@ fn hash_blocks_parallel(data: &[u8], base: &Sha256) -> Vec<u8> {
 }
 
 fn generate_hash_tree(
-    file: &mut File,
+    file: &File,
     image_size: u64,
     salt: &[u8],
     level_offsets: &[usize],
@@ -122,38 +122,38 @@ fn generate_hash_tree(
     let base = Sha256::new_with_prefix(salt);
     let mut tree = vec![0u8; tree_size];
 
+    // SAFETY: Read-only mapping of the image prefix [0..image_size] while it is not concurrently modified.
+    let mmap = unsafe {
+        MmapOptions::new()
+            .len(image_size as usize)
+            .map(file)?
+    };
+    #[cfg(unix)]
+    let _ = mmap.advise(memmap2::Advice::Sequential);
+
     if image_size == BLOCK_SIZE as u64 {
-        let mut buf = [0u8; BLOCK_SIZE];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut buf)?;
         let mut h = base;
-        h.update(buf);
+        h.update(&mmap[..BLOCK_SIZE]);
         let digest: [u8; DIGEST_SIZE] = h.finalize().into();
         return Ok((digest, tree));
     }
 
-    // Level 0: read image sequentially in 8 MiB chunks and hash blocks in parallel.
-    file.seek(SeekFrom::Start(0))?;
+    // Level 0: hash 4 KiB blocks directly from mmap in parallel.
     let level0_offset = level_offsets[0];
-    let mut buf = vec![0u8; CHUNK_BLOCKS * BLOCK_SIZE];
-    let mut remaining = image_size as usize;
-    let mut out_pos = level0_offset;
-
-    while remaining > 0 {
-        let to_read = remaining.min(buf.len());
-        file.read_exact(&mut buf[..to_read])?;
-        let digests = hash_blocks_parallel(&buf[..to_read], &base);
-        tree[out_pos..out_pos + digests.len()].copy_from_slice(&digests);
-        out_pos += digests.len();
-        remaining -= to_read;
-    }
+    let num_blocks = (image_size as usize) / BLOCK_SIZE;
+    let level0_out = &mut tree[level0_offset..level0_offset + num_blocks * DIGEST_SIZE];
+    level0_out
+        .par_chunks_exact_mut(DIGEST_SIZE)
+        .zip(mmap.par_chunks_exact(BLOCK_SIZE))
+        .for_each(|(dst, blk)| {
+            let mut h = base.clone();
+            h.update(blk);
+            dst.copy_from_slice(&h.finalize());
+        });
 
     // Upper levels: hash previous level in memory in parallel.
     let mut prev_offset = level0_offset;
-    let mut prev_size = round_to_multiple(
-        (image_size as usize / BLOCK_SIZE) * DIGEST_SIZE,
-        BLOCK_SIZE,
-    );
+    let mut prev_size = round_to_multiple(num_blocks * DIGEST_SIZE, BLOCK_SIZE);
 
     for &cur_offset in &level_offsets[1..] {
         let digests = hash_blocks_parallel(&tree[prev_offset..prev_offset + prev_size], &base);
@@ -409,7 +409,7 @@ pub fn add_hashtree_footer(
     let (level_offsets, tree_size) = calc_hash_level_offsets(file_len);
     let tree_offset = file_len;
     let (root_digest, hash_tree) =
-        generate_hash_tree(&mut file, file_len, &salt, &level_offsets, tree_size)
+        generate_hash_tree(&file, file_len, &salt, &level_offsets, tree_size)
             .map_err(|e| format!("hashtree generation failed: {e}"))?;
 
     let ht_desc = encode_hashtree_descriptor(
@@ -549,7 +549,7 @@ pub fn verify_image(image_path: &Path, key_path: Option<&Path>) -> Result<(), St
     }
 
     let (computed_root, computed_tree) =
-        generate_hash_tree(&mut file, ht_image_size, salt, &level_offsets, ht_tree_size)
+        generate_hash_tree(&file, ht_image_size, salt, &level_offsets, ht_tree_size)
             .map_err(|e| format!("failed to compute hashtree: {e}"))?;
 
     if computed_root != expected_root {

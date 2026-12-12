@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use rayon::prelude::*;
 use regex::Regex;
@@ -966,7 +967,22 @@ fn build_dir_blocks(entries: &[(u32, u8, &[u8])]) -> Vec<[u8; BLOCK_SIZE]> {
 struct FastErofsReader {
     layers: Vec<(String, ErofsImage)>,
     index: HashMap<String, (usize, u64)>,
-    upper_dirs: Vec<PathBuf>,
+    overridden: HashSet<String>,
+}
+
+fn collect_upper_paths(root: &Path, dir: &Path, out: &mut HashSet<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(rel) = p.strip_prefix(root) {
+            out.insert(rel.to_string_lossy().into_owned());
+        }
+        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+            collect_upper_paths(root, &p, out);
+        }
+    }
 }
 
 impl FastErofsReader {
@@ -991,15 +1007,22 @@ impl FastErofsReader {
             }
             layers.push((norm_prefix.to_string(), erofs));
         }
+        let mut overridden = HashSet::new();
+        for up in upper_dirs {
+            collect_upper_paths(up, up, &mut overridden);
+        }
         Ok(Self {
             layers,
             index,
-            upper_dirs: upper_dirs.to_vec(),
+            overridden,
         })
     }
 
     fn read_unmodified(&self, rel_path: &Path, expected_size: u64) -> Option<Vec<u8>> {
         let rel_str = rel_path.to_string_lossy();
+        if self.overridden.contains(rel_str.as_ref()) {
+            return None;
+        }
         let abs_path = format!("/{rel_str}");
         let &(layer_idx, nid) = self.index.get(&abs_path)?;
         let (prefix, erofs) = &self.layers[layer_idx];
@@ -1011,12 +1034,8 @@ impl FastErofsReader {
                 .map(|s| s.trim_start_matches('/'))
                 .unwrap_or(rel_str.as_ref())
         };
-        for up in &self.upper_dirs {
-            if fs::symlink_metadata(up.join(rel_path)).is_ok()
-                || fs::symlink_metadata(up.join(layer_rel)).is_ok()
-            {
-                return None;
-            }
+        if self.overridden.contains(layer_rel) {
+            return None;
         }
         let inode = erofs.read_inode(nid).ok()?;
         let data = erofs.read_file(&inode).ok()?;
@@ -1037,13 +1056,18 @@ pub fn populate_ext4(
     erofs_layers: &[(String, PathBuf)],
     upper_dirs: &[PathBuf],
 ) -> Result<(), String> {
+    let prof = std::env::var_os("MYSTIC_PROFILE").is_some();
+    let t0 = Instant::now();
     let fast_erofs = if erofs_layers.is_empty() {
         None
     } else {
         Some(FastErofsReader::open(erofs_layers, upper_dirs)?)
     };
+    let t_erofs = t0.elapsed();
+
     let fs_cfg = FsConfig::load(fs_config_dir);
     let fc = FileContexts::load(file_contexts_path)?;
+    let t_cfg = t0.elapsed();
     let mut img = Ext4Image::open(image_path)
         .map_err(|e| format!("failed to open ext4 image {}: {e}", image_path.display()))?;
     img.free_root_initial_blocks().map_err(|e| e.to_string())?;
@@ -1070,6 +1094,7 @@ pub fn populate_ext4(
     if let NodeKind::Dir { ref mut children } = nodes[0].kind {
         *children = root_children;
     }
+    let t_walk = t0.elapsed();
 
     // Mark inodes and allocate data blocks sequentially.
     for node in &nodes {
@@ -1128,15 +1153,21 @@ pub fn populate_ext4(
             .collect::<io::Result<Vec<_>>>()
             .map_err(|e| format!("failed to read source file: {e}"))?;
 
+        // Coalesce contiguous blocks across all files in this batch into a single write buffer.
+        let mut batch_blks: Vec<u32> = Vec::new();
+        let mut batch_buf: Vec<u8> = Vec::new();
         for (idx, buf) in contents {
             let num_blks = buf.len() / BLOCK_SIZE;
             let blks = img.alloc_blocks(num_blks).map_err(|e| e.to_string())?;
-            img.write_blocks_coalesced(&blks, &buf)
-                .map_err(|e| e.to_string())?;
+            batch_blks.extend_from_slice(&blks);
+            batch_buf.extend_from_slice(&buf);
             nodes[idx].data_blocks = blks;
         }
+        img.write_blocks_coalesced(&batch_blks, &batch_buf)
+            .map_err(|e| e.to_string())?;
         b_start = b_end;
     }
+    let t_data = t0.elapsed();
 
     // Allocate and write directory blocks and long symlinks.
     let mut parent_map: HashMap<usize, u32> = HashMap::new();
@@ -1261,5 +1292,17 @@ pub fn populate_ext4(
     }
 
     img.flush_metadata(timestamp).map_err(|e| e.to_string())?;
+    if prof {
+        let t_end = t0.elapsed();
+        eprintln!(
+            "PROFILE populate-ext4: erofs_open={:.2}s cfg={:.2}s walk={:.2}s data={:.2}s meta={:.2}s total={:.2}s",
+            t_erofs.as_secs_f64(),
+            (t_cfg - t_erofs).as_secs_f64(),
+            (t_walk - t_cfg).as_secs_f64(),
+            (t_data - t_walk).as_secs_f64(),
+            (t_end - t_data).as_secs_f64(),
+            t_end.as_secs_f64(),
+        );
+    }
     Ok(())
 }

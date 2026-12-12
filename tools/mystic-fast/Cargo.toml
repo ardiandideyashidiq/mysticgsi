@@ -18,6 +18,10 @@ sha2 = "0.10"
 [dev-dependencies]
 criterion = "0.5"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.bench]
 debug = 1
 

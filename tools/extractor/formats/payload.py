@@ -461,18 +461,49 @@ def extract_payload(
         ]
         if target_partitions is not None:
             cmd.extend(["--partitions", ",".join(sorted(target_partitions))])
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0:
-            extracted_fast = [line for line in res.stdout.splitlines() if line]
+        import threading
+
+        stdout_lines: List[str] = []
+        stderr_lines: List[str] = []
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            def _read_stdout():
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.rstrip("\r\n")
+                    if line:
+                        stdout_lines.append(line)
+
+            t_out = threading.Thread(target=_read_stdout, daemon=True)
+            t_out.start()
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                text = line.rstrip("\r\n")
+                if text:
+                    stderr_lines.append(text)
+                    if logger and text.startswith("[payload]"):
+                        logger(text)
+            t_out.join()
+            rc = proc.wait()
+        if rc == 0:
             if logger:
-                for path in extracted_fast:
+                for path in stdout_lines:
                     name = os.path.splitext(os.path.basename(path))[0]
                     logger(f"Extracted payload partition {name}")
-            return extracted_fast
-        if res.returncode != 3:
-            msg = res.stderr.strip().removeprefix("mystic-fast: ")
+            return stdout_lines
+        if rc != 3:
+            err_lines = [
+                line.removeprefix("mystic-fast: ")
+                for line in stderr_lines
+                if not line.startswith("[payload]")
+            ]
+            msg = err_lines[-1] if err_lines else ""
             raise PayloadError(
-                msg or f"mystic-fast extract-payload failed ({res.returncode})"
+                msg or f"mystic-fast extract-payload failed ({rc})"
             )
 
     os.makedirs(output_dir, exist_ok=True)

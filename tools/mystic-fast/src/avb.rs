@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use memmap2::MmapOptions;
 use rayon::prelude::*;
@@ -408,9 +409,19 @@ pub fn add_hashtree_footer(
 
     let (level_offsets, tree_size) = calc_hash_level_offsets(file_len);
     let tree_offset = file_len;
+    let t_ht = Instant::now();
+    eprintln!(
+        "[avb] Hashing {:.1} MB ({} blocks)...",
+        file_len as f64 / (1024.0 * 1024.0),
+        file_len / BLOCK_SIZE as u64,
+    );
     let (root_digest, hash_tree) =
         generate_hash_tree(&file, file_len, &salt, &level_offsets, tree_size)
             .map_err(|e| format!("hashtree generation failed: {e}"))?;
+    eprintln!(
+        "[avb] Hashtree computed in {:.2}s; writing footer...",
+        t_ht.elapsed().as_secs_f64(),
+    );
 
     let ht_desc = encode_hashtree_descriptor(
         file_len,

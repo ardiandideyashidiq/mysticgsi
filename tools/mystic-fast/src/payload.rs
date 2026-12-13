@@ -4,6 +4,9 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use bzip2::read::BzDecoder;
 use rayon::prelude::*;
@@ -601,11 +604,22 @@ pub fn extract_payload(
     fs::create_dir_all(output_dir)?;
     let pid = std::process::id();
     let payload_file = &f;
+    let total_ops: usize = selected.iter().map(|p| p.operations.len()).sum();
+    let done_ops = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let t_start = Instant::now();
+    let last_log = Mutex::new(t_start);
+    eprintln!(
+        "[payload] Extracting {} partitions ({} ops)...",
+        selected.len(),
+        total_ops
+    );
 
     let results: Vec<Result<Option<PathBuf>, PayloadErr>> = selected
         .par_iter()
         .enumerate()
         .map(|(idx, part)| {
+            let t_part = Instant::now();
             let name = part.partition_name.as_deref().unwrap();
             let tmp_path = output_dir.join(format!(".payload-{pid}-{idx}.img"));
             let mut guard = TempGuard {
@@ -662,6 +676,22 @@ pub fn extract_payload(
                                         let decoded =
                                             decode_op(op.op_type.unwrap(), &raw[..len])?;
                                         write_op_data_at(&out, op, &decoded, bs)?;
+                                        let ops = done_ops.fetch_add(1, Ordering::Relaxed) + 1;
+                                        let bytes = done_bytes
+                                            .fetch_add(decoded.len() as u64, Ordering::Relaxed)
+                                            + decoded.len() as u64;
+                                        if let Ok(mut guard) = last_log.try_lock() {
+                                            if guard.elapsed().as_secs() >= 2 {
+                                                let elapsed = t_start.elapsed().as_secs_f64();
+                                                let mb = bytes as f64 / (1024.0 * 1024.0);
+                                                eprintln!(
+                                                    "[payload] {ops}/{total_ops} ops ({:.0} MB, {:.0} MB/s)",
+                                                    mb,
+                                                    mb / elapsed.max(0.001)
+                                                );
+                                                *guard = Instant::now();
+                                            }
+                                        }
                                         Ok(())
                                     },
                                 )?;
@@ -698,6 +728,22 @@ pub fn extract_payload(
                             }
                             let decoded = decode_op(op.op_type.unwrap(), &raw[..len])?;
                             write_op_data_at(&out, op, &decoded, bs)?;
+                            let ops = done_ops.fetch_add(1, Ordering::Relaxed) + 1;
+                            let bytes = done_bytes
+                                .fetch_add(decoded.len() as u64, Ordering::Relaxed)
+                                + decoded.len() as u64;
+                            if let Ok(mut guard) = last_log.try_lock() {
+                                if guard.elapsed().as_secs() >= 2 {
+                                    let elapsed = t_start.elapsed().as_secs_f64();
+                                    let mb = bytes as f64 / (1024.0 * 1024.0);
+                                    eprintln!(
+                                        "[payload] {ops}/{total_ops} ops ({:.0} MB, {:.0} MB/s)",
+                                        mb,
+                                        mb / elapsed.max(0.001)
+                                    );
+                                    *guard = Instant::now();
+                                }
+                            }
                             Ok(())
                         })?;
                 }
@@ -709,7 +755,13 @@ pub fn extract_payload(
             let out_path = output_dir.join(format!("{name}.img"));
             fs::rename(&tmp_path, &out_path)?;
             guard.keep = true;
-            if fs::metadata(&out_path)?.len() > 0 {
+            let out_size = fs::metadata(&out_path)?.len();
+            eprintln!(
+                "[payload] Finished {name} ({:.1} MB) in {:.2}s",
+                out_size as f64 / (1024.0 * 1024.0),
+                t_part.elapsed().as_secs_f64()
+            );
+            if out_size > 0 {
                 Ok(Some(out_path))
             } else {
                 Ok(None)

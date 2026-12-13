@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -1192,6 +1194,20 @@ pub fn populate_ext4(
         *children = root_children;
     }
     let t_walk = t0.elapsed();
+    let total_file_bytes: u64 = nodes
+        .iter()
+        .filter_map(|n| match n.kind {
+            NodeKind::File { size, .. } => Some(size),
+            _ => None,
+        })
+        .sum();
+    eprintln!(
+        "[populate-ext4] Walked {} nodes ({:.1} MB) in {:.2}s (erofs_open={:.2}s)",
+        nodes.len(),
+        total_file_bytes as f64 / (1024.0 * 1024.0),
+        (t_walk - t_cfg).as_secs_f64(),
+        t_erofs.as_secs_f64(),
+    );
 
     // Mark inodes and allocate data blocks sequentially.
     for node in &nodes {
@@ -1219,6 +1235,11 @@ pub fn populate_ext4(
     }
 
     let img_file = &img.file;
+    let total_files = file_indices.len();
+    let done_files = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let t_data_start = Instant::now();
+    let last_log = Mutex::new(t_data_start);
     file_indices
         .par_iter()
         .try_for_each(|&idx| -> Result<(), String> {
@@ -1238,12 +1259,39 @@ pub fn populate_ext4(
                 buf.resize(padded, 0);
                 Ext4Image::write_blocks_at(img_file, &nodes[idx].data_blocks, &buf)
                     .map_err(|e| e.to_string())?;
+                let files = done_files.fetch_add(1, Ordering::Relaxed) + 1;
+                let bytes = done_bytes.fetch_add(size, Ordering::Relaxed) + size;
+                if let Ok(mut guard) = last_log.try_lock() {
+                    if guard.elapsed().as_secs() >= 2 {
+                        let elapsed = t_data_start.elapsed().as_secs_f64();
+                        let mb = bytes as f64 / (1024.0 * 1024.0);
+                        let total_mb = total_file_bytes as f64 / (1024.0 * 1024.0);
+                        let pct = if total_file_bytes > 0 {
+                            (bytes as f64 * 100.0) / total_file_bytes as f64
+                        } else {
+                            100.0
+                        };
+                        eprintln!(
+                            "[populate-ext4] Writing data: {:.0}/{:.0} MB ({:.0}%, {files}/{total_files} files, {:.0} MB/s)",
+                            mb,
+                            total_mb,
+                            pct,
+                            mb / elapsed.max(0.001),
+                        );
+                        *guard = Instant::now();
+                    }
+                }
                 Ok(())
             } else {
                 unreachable!()
             }
         })?;
     let t_data = t0.elapsed();
+    eprintln!(
+        "[populate-ext4] Wrote {:.1} MB in {:.2}s; writing dirs & inodes...",
+        total_file_bytes as f64 / (1024.0 * 1024.0),
+        (t_data - t_walk).as_secs_f64(),
+    );
 
     // Allocate and write directory blocks and long symlinks.
     let mut parent_map: HashMap<usize, u32> = HashMap::new();

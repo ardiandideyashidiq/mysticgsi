@@ -18,6 +18,7 @@ const EROFS_SUPER_OFFSET: u64 = 1024;
 const EROFS_SUPER_MAGIC: u32 = 0xE0F5_E1E2;
 const EROFS_FEATURE_COMPAT_MTIME: u32 = 0x0002;
 const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0001;
+const EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER: u32 = 0x0002;
 
 const EROFS_LAYOUT_FLAT_PLAIN: u8 = 0;
 const EROFS_LAYOUT_COMPRESSED_FULL: u8 = 1;
@@ -155,8 +156,15 @@ fn compress_file_blocks(data: &[u8], scratch: &mut [u8]) -> (Vec<u8>, Vec<bool>,
 }
 
 fn encode_full_map_from_raw(start_blk: u32, lclusters: &[RawLCluster]) -> Vec<u8> {
+    const Z_EROFS_ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
+    const Z_EROFS_LI_D0_CBLKCNT: u16 = 1 << 11;
+
     let n = lclusters.len();
     let mut out = vec![0u8; 8 + n * 8];
+    let has_big_pcluster = lclusters.iter().any(|lc| lc.compressedblks > 1);
+    if has_big_pcluster {
+        write_u16(&mut out, 4, Z_EROFS_ADVISE_BIG_PCLUSTER_1);
+    }
     // Pre-compute next non-NONHEAD index for delta[1].
     let mut next_head = vec![n; n];
     let mut cur_next = n;
@@ -172,7 +180,14 @@ fn encode_full_map_from_raw(start_blk: u32, lclusters: &[RawLCluster]) -> Vec<u8
         let base = 8 + i * 8;
         write_u16(&mut out, base, lc.ltype & 3);
         if lc.ltype == 2 {
-            let d0 = (i - last_head) as u16;
+            let d0 = if has_big_pcluster
+                && i == last_head + 1
+                && lclusters[last_head].compressedblks > 1
+            {
+                (lclusters[last_head].compressedblks as u16) | Z_EROFS_LI_D0_CBLKCNT
+            } else {
+                (i - last_head) as u16
+            };
             let d1 = next_head[i].saturating_sub(i) as u16;
             write_u16(&mut out, base + 2, 0);
             write_u16(&mut out, base + 4, d0);
@@ -606,7 +621,11 @@ pub fn build_erofs(
     write_u64(&mut sb, 24, timestamp);
     write_u32(&mut sb, 36, total_blocks);
     write_u32(&mut sb, 40, meta_blkaddr);
-    write_u32(&mut sb, 80, EROFS_FEATURE_INCOMPAT_ZERO_PADDING);
+    write_u32(
+        &mut sb,
+        80,
+        EROFS_FEATURE_INCOMPAT_ZERO_PADDING | EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER,
+    );
     write_u16(&mut sb, 84, 0x0001); // LZ4
     let mut uuid = [0u8; 16];
     let _ = getrandom::getrandom(&mut uuid);

@@ -295,7 +295,9 @@ impl ErofsImage {
         let h_advise = read_u16(hdr, 4);
         let h_alg = hdr[6];
         let lclusterbits = 12 + (hdr[7] & 0x07) as usize;
-        if (h_alg & 0x0F) != 0 || lclusterbits != 12 || (h_advise & !EROFS_ADVISE_COMPACTED_2B) != 0
+        if (h_alg & 0x0F) != 0
+            || lclusterbits != 12
+            || (h_advise & !(EROFS_ADVISE_COMPACTED_2B | 0x0006)) != 0
         {
             return None;
         }
@@ -307,20 +309,23 @@ impl ErofsImage {
             .decode_compact_lclusters(ext_base, total_lclusters, compacted_2b, lclusterbits, h_advise)
             .ok()?;
 
-        let mut pcluster_count = 0u32;
+        let mut pcluster_blks = 0u32;
         for lc in &lclusters {
-            if lc.ltype == Z_EROFS_LCLUSTER_TYPE_HEAD2 || lc.compressedblks > 1 {
+            if lc.ltype == Z_EROFS_LCLUSTER_TYPE_HEAD2 || lc.compressedblks > 0x7FF {
                 return None;
             }
             if lc.ltype != Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-                pcluster_count += 1;
+                if lc.compressedblks == 0 {
+                    return None;
+                }
+                pcluster_blks = pcluster_blks.checked_add(lc.compressedblks)?;
             }
         }
-        if pcluster_count == 0 {
+        if pcluster_blks == 0 {
             return None;
         }
 
-        let mut blocks = Vec::with_capacity((pcluster_count as usize) * self.block_size);
+        let mut blocks = Vec::with_capacity((pcluster_blks as usize) * self.block_size);
         let mut raw_lclusters = Vec::with_capacity(lclusters.len());
         let mut cur_pcluster = 0u32;
         for lc in lclusters {
@@ -328,16 +333,18 @@ impl ErofsImage {
                 0
             } else {
                 let b_start = (lc.blkaddr as usize) * self.block_size;
-                let blk = self.mmap.get(b_start..b_start + self.block_size)?;
+                let b_len = (lc.compressedblks as usize) * self.block_size;
+                let blk = self.mmap.get(b_start..b_start + b_len)?;
                 blocks.extend_from_slice(blk);
                 let off = cur_pcluster;
-                cur_pcluster += 1;
+                cur_pcluster += lc.compressedblks;
                 off
             };
             raw_lclusters.push(RawLCluster {
                 ltype: lc.ltype,
                 clusterofs: lc.clusterofs,
                 pcluster_offset,
+                compressedblks: lc.compressedblks,
             });
         }
         Some((blocks, raw_lclusters))
@@ -617,6 +624,7 @@ pub struct RawLCluster {
     pub ltype: u16,
     pub clusterofs: u16,
     pub pcluster_offset: u32,
+    pub compressedblks: u32,
 }
 
 struct LCluster {

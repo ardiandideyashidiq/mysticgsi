@@ -17,6 +17,10 @@ on early-init && property:ro.product.vendor.device=Infinix-X670
     write /dev/kmsg "DIAG early-init"
     # Override vendor ro.sf.lcd_density=480 for the 1080x2400 X670 panel.
     setprop qemu.sf.lcd_density 460
+    # Enable 50MP HD stream support in TranssionCamera on Infinix X670.
+    setprop ro.tran_cam_cs_support 1
+    setprop ro.tran_rm2.support 1
+    setprop ro.tran_cam_quickup_support 1
 
 on init && property:ro.product.vendor.device=spinel
     write /dev/kmsg "DIAG init"

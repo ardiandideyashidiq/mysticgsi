@@ -774,3 +774,101 @@ class LiveMountAndSepolicyAndDexTests(unittest.TestCase):
         )
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["pattern_offsets"], [0])
+
+
+class ApkPatchTests(unittest.TestCase):
+    def test_apply_patch_bundle_replace_skip_and_stop(self):
+        import json
+        import tempfile
+        from tools.debug.apk_patch import apply_patch_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            smali = os.path.join(tmp, "smali", "Test.smali")
+            os.makedirs(os.path.dirname(smali))
+            with open(smali, "w", encoding="utf-8") as fh:
+                fh.write("const/16 p0, 0x80\n")
+
+            bundle = os.path.join(tmp, "patch.json")
+            with open(bundle, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "patches": [
+                            {
+                                "name": "set-height",
+                                "file": "smali/Test.smali",
+                                "ops": [
+                                    {
+                                        "op": "replace",
+                                        "target": "0x80",
+                                        "replacement": "0x6c",
+                                        "count": 1,
+                                    }
+                                ],
+                            },
+                            {
+                                "name": "optional-skip",
+                                "file": "smali/Test.smali",
+                                "on_failure": "skip",
+                                "ops": [
+                                    {
+                                        "op": "replace",
+                                        "target": "missing",
+                                        "replacement": "x",
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                    fh,
+                )
+            res = apply_patch_bundle(tmp, bundle)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["applied"], ["set-height"])
+            self.assertEqual(res["skipped"], ["optional-skip"])
+            with open(smali, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "const/16 p0, 0x6c\n")
+
+            with open(bundle, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "patches": [
+                            {
+                                "name": "must-match",
+                                "file": "smali/Test.smali",
+                                "ops": [
+                                    {
+                                        "op": "replace",
+                                        "target": "nope",
+                                        "replacement": "y",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                    fh,
+                )
+            fail_res = apply_patch_bundle(tmp, bundle)
+            self.assertFalse(fail_res["ok"])
+            self.assertEqual(fail_res["failed"][0]["name"], "must-match")
+
+    def test_deploy_apk_live_runner(self):
+        from tools.debug.apk_patch import deploy_apk_live
+
+        calls = []
+
+        def runner(cmd):
+            calls.append(cmd)
+            return 0, "", ""
+
+        res = deploy_apk_live(
+            "/tmp/p.apk",
+            "/product/app/Plugin/Plugin.apk",
+            oat_dir="/product/app/Plugin/oat",
+            restart_process="com.android.systemui",
+            runner=runner,
+        )
+        self.assertTrue(res["ok"])
+        joined = " ".join(" ".join(c) for c in calls)
+        self.assertIn("push /tmp/p.apk /data/local/tmp/_mg_apk/p.apk", joined)
+        self.assertIn("killall com.android.systemui", joined)
+        self.assertIn("/product/app/Plugin/oat", joined)

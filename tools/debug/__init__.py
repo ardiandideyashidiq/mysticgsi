@@ -1,6 +1,7 @@
 """Debugging, reverse engineering, and hex-patch verification helpers."""
 
 from .adb_triage import collect_device_status, format_device_status
+from .deps import parse_elf_needed, resolve_deps
 from .dex_inspect import inspect_dex_methods, inspect_jar_methods
 from .disasm import (
     disassemble_around,
@@ -71,9 +72,11 @@ __all__ = [
     "list_apex_contents",
     "normalize_hex",
     "parse_avc_denials",
+    "parse_elf_needed",
     "pull_avc_denials",
     "pull_logcat",
     "pull_pstore",
+    "resolve_deps",
     "suggest_unique_context",
     "summarize_logcat",
     "swap_endian_32",

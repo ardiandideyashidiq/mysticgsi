@@ -55,3 +55,5 @@ venv
 # END packed-assets
 # Secrets and ids; never committed
 .env
+pstore/
+gsi*

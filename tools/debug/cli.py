@@ -6,6 +6,14 @@ import os
 import sys
 
 from .adb_triage import collect_device_status, format_device_status
+from .apk_patch import (
+    apply_patch_bundle,
+    build_dex_swap_apk,
+    capture_screen,
+    deploy_apk_live,
+    pull_and_decode,
+)
+from .deps import resolve_deps
 from .dex_inspect import inspect_jar_methods
 from .disasm import disassemble_around
 from .dsr import format_dsr_report, run_dsr_checks
@@ -388,6 +396,152 @@ def _cmd_dex_find(args: argparse.Namespace) -> int:
     return 0 if items else 1
 
 
+def _cmd_resolve_deps(args: argparse.Namespace) -> int:
+    res = resolve_deps(
+        args.target,
+        source_root=args.source_root,
+        gsi_root=args.gsi_root,
+        copy_to=args.copy_to,
+        include_core=args.include_core,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"Target: {res['target']}")
+    print(f"Source root: {res['source_root']}")
+    if res["gsi_root"]:
+        print(
+            f"GSI root: {res['gsi_root']} "
+            f"({res['satisfied_by_gsi_count']} libs already satisfied)"
+        )
+    if res.get("conflict_permissions"):
+        print("\nPotential duplicate-permission conflicts:")
+        for perm in res["conflict_permissions"]:
+            print(f"  {perm}")
+    if res["needed_from_source"]:
+        print("\nNeeded native libs from source:")
+        for item in res["needed_from_source"]:
+            print(f"  [{item['arch']}] {item['soname']} -> {item['dest_rel']}")
+    if res["framework_jars"]:
+        print("\nNeeded framework JARs:")
+        for item in res["framework_jars"]:
+            print(f"  {item['library']} -> {item['dest_rel']}")
+    if res["permission_xmls"]:
+        print("\nNeeded permission XMLs:")
+        for item in res["permission_xmls"]:
+            print(f"  ({item['reason']}) -> {item['dest_rel']}")
+    if res["missing_everywhere"]:
+        print("\nUnresolved libs (likely NDK/APEX/vendor HAL):")
+        for item in res["missing_everywhere"]:
+            print(f"  [{item['arch']}] {item['soname']}")
+    if res["copied"]:
+        print(f"\nCopied {len(res['copied'])} file(s) to {args.copy_to}")
+    return 0
+
+
+def _cmd_apk_patch(args: argparse.Namespace) -> int:
+    work_dir = os.path.abspath(args.work_dir)
+    bundle_meta: dict[str, object] = {}
+    if args.bundle:
+        with open(args.bundle, encoding="utf-8") as fh:
+            bundle_meta = json.load(fh)
+
+    device_apk = args.target or bundle_meta.get("target")
+    oat_dir = args.oat_dir or bundle_meta.get("oat_dir")
+    restart_proc = args.restart or bundle_meta.get("process")
+    dec_dir = os.path.join(work_dir, "dec")
+    orig_apk = (
+        os.path.join(work_dir, os.path.basename(str(device_apk)))
+        if device_apk
+        else args.orig_apk
+    )
+
+    report: dict[str, object] = {"work_dir": work_dir}
+    if args.pull or (device_apk and not os.path.isdir(dec_dir)):
+        if not device_apk:
+            print("error: --target (or bundle.target) required", file=sys.stderr)
+            return 2
+        res = pull_and_decode(
+            str(device_apk),
+            work_dir,
+            force_pull=args.pull,
+            force_decode=args.decode,
+            decode_resources=args.resources,
+            serial=args.serial,
+        )
+        report["pull"] = res
+        if not res["ok"]:
+            print(json.dumps(report, indent=2) if args.json else res["error"])
+            return 1
+        orig_apk = str(res["orig_apk"])
+
+    if args.bundle:
+        res = apply_patch_bundle(dec_dir, args.bundle)
+        report["patch"] = {
+            k: res[k] for k in ("ok", "applied", "skipped", "failed")
+        }
+        if not res["ok"]:
+            print(json.dumps(report, indent=2) if args.json else res["failed"])
+            return 1
+
+    out_apk = args.out or os.path.join(work_dir, "patched.apk")
+    if args.build or args.deploy:
+        if not orig_apk or not os.path.isfile(str(orig_apk)):
+            print("error: original APK not found in work_dir", file=sys.stderr)
+            return 2
+        dex_tuple = tuple(args.dex) if args.dex else None
+        res = build_dex_swap_apk(
+            str(orig_apk), dec_dir, out_apk, dex_names=dex_tuple
+        )
+        report["build"] = res
+        if not res["ok"]:
+            print(json.dumps(report, indent=2) if args.json else res["error"])
+            return 1
+
+    if args.deploy:
+        if not device_apk:
+            print("error: --target (or bundle.target) required", file=sys.stderr)
+            return 2
+        res = deploy_apk_live(
+            out_apk,
+            str(device_apk),
+            oat_dir=str(oat_dir) if oat_dir else None,
+            restart_process=str(restart_proc) if restart_proc else None,
+            serial=args.serial,
+        )
+        report["deploy"] = res
+        if not res["ok"]:
+            print(json.dumps(report, indent=2) if args.json else res["error"])
+            return 1
+
+    if args.screencap:
+        if args.deploy:
+            import time
+
+            time.sleep(args.wait)
+        res = capture_screen(
+            args.screencap, unlock=args.unlock, serial=args.serial
+        )
+        report["screencap"] = res
+        if not res["ok"]:
+            print(json.dumps(report, indent=2) if args.json else res["error"])
+            return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        if "patch" in report:
+            p = report["patch"]
+            print(f"Patched: applied={p['applied']} skipped={p['skipped']}")
+        if "build" in report:
+            print(f"Built: {out_apk} (dex={report['build']['swapped_dex']})")
+        if "deploy" in report:
+            print(f"Deployed -> {device_apk} (restarted={restart_proc})")
+        if "screencap" in report:
+            print(f"Screenshot -> {args.screencap}")
+    return 0
+
+
 def register_debug_subcommands(parser: argparse.ArgumentParser) -> None:
     sub = parser.add_subparsers(dest="debug_command", required=True)
 
@@ -549,3 +703,51 @@ def register_debug_subcommands(parser: argparse.ArgumentParser) -> None:
     df.add_argument("--hex", help="hex byte pattern to search in method body")
     df.add_argument("--json", action="store_true", help="emit JSON")
     df.set_defaults(func=_cmd_dex_find)
+
+    rd = sub.add_parser(
+        "resolve-deps",
+        help="resolve native/framework deps for importing an APK or ELF",
+    )
+    rd.add_argument("target", help="path to APK, app dir, or ELF binary")
+    rd.add_argument("--source-root", help="unpacked source firmware root")
+    rd.add_argument("--gsi-root", help="target GSI root to filter existing")
+    rd.add_argument("--copy-to", help="copy app and missing deps to dir")
+    rd.add_argument(
+        "--include-core",
+        action="store_true",
+        help="include core Bionic/NDK libraries in output",
+    )
+    rd.add_argument("--json", action="store_true", help="emit JSON")
+    rd.set_defaults(func=_cmd_resolve_deps)
+
+    ap = sub.add_parser(
+        "apk-patch",
+        help="Yamako-style declarative smali patch, dex-swap, and live deploy",
+    )
+    ap.add_argument("--work-dir", required=True, help="workspace directory")
+    ap.add_argument("--bundle", help="path to patch.json bundle")
+    ap.add_argument("--target", help="device APK path (overrides bundle)")
+    ap.add_argument("--orig-apk", help="local original APK if --target unset")
+    ap.add_argument("--oat-dir", help="device oat dir to mask (overrides)")
+    ap.add_argument("--restart", help="process name to killall on deploy")
+    ap.add_argument("--pull", action="store_true", help="force pull from adb")
+    ap.add_argument("--decode", action="store_true", help="force re-decode")
+    ap.add_argument(
+        "--resources", action="store_true", help="decode resources too"
+    )
+    ap.add_argument(
+        "--dex", action="append", help="specific classes*.dex to swap"
+    )
+    ap.add_argument("--build", action="store_true", help="rebuild + zipalign")
+    ap.add_argument("--deploy", action="store_true", help="bind-mount live")
+    ap.add_argument("--out", help="output patched APK path")
+    ap.add_argument("--screencap", help="capture PNG screenshot after deploy")
+    ap.add_argument(
+        "--unlock", action="store_true", help="dismiss keyguard before cap"
+    )
+    ap.add_argument(
+        "--wait", type=float, default=5.0, help="seconds to wait post-deploy"
+    )
+    ap.add_argument("-s", "--serial", help="ADB device serial")
+    ap.add_argument("--json", action="store_true", help="emit JSON")
+    ap.set_defaults(func=_cmd_apk_patch)

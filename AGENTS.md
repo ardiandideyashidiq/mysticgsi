@@ -30,6 +30,11 @@ uv run python -m unittest discover -s tests -v
   --work-dir … --partitions system`); discovery does not run it.
 - PUFFDIFF tests skip (3) until the Rust helper is built:
   `./setup_host.py --puffdiff` (Cargo 1.83+, builds `tools/puffpatch/`).
+- Rust accelerator (`tools/mystic-fast/`, Cargo 1.83+): after editing Rust
+  code, rebuild and verify before running Python tests:
+  `cargo build --release --manifest-path tools/mystic-fast/Cargo.toml`,
+  `cargo clippy --manifest-path tools/mystic-fast/Cargo.toml --all-targets -- -D warnings`,
+  `cargo test --manifest-path tools/mystic-fast/Cargo.toml --release`.
 
 ## Running a build
 
@@ -76,6 +81,13 @@ uv run mysticgsi clean [-y]      # wipes tmp/ AND out/ (rebuild state)
 - `tools/fs/` — ext4/EROFS/F2FS unpack and SELinux labels;
   `tools/image/` — ext4/EROFS building, AVB signing, ADB key handling;
   `tools/host/` — bundled-tool lookup and Windows case-sensitivity setup.
+- `tools/mystic-fast/` — optional Rust release binary (`fsops._find_fast_helper()`)
+  accelerating `payload.bin`, `unsparse`, `unpack-super`, `sdat`, read-only
+  `extract-ext4`/`ext4-cat`/`extract-f2fs`/`erofs-*`, `populate-ext4`,
+  `build-erofs` (`lz4`/`lz4hc` with raw stock EROFS pass-through), AVB
+  signing/verify, `read-labels`/`filter-context-gaps`, `extract-apex-payload`,
+  `patch-jar`/`patch-dex`, `scan-cpu-features`, and `scan-32bit-programs`.
+  Python callers fall back to pure-Python/bundled tools if unbuilt.
 - `tools/porting/` — patch pipeline. Patch modules get a `PatchContext`
   (cached props, partition lookup), never `RomPorter`. Read
   `docs/porting.md` before touching hooks, prop caching (`reload_props`),

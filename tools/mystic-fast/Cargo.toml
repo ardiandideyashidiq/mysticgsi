@@ -17,6 +17,7 @@ regex = "1.11"
 rsa = { version = "0.9", features = ["sha2"] }
 sha2 = "0.10"
 xz2 = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [dev-dependencies]

@@ -11,3 +11,4 @@ pub mod payload;
 pub mod sdat;
 pub mod sparse;
 pub mod super_img;
+pub mod zip_ops;

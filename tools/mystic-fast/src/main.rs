@@ -21,7 +21,9 @@ fn usage() -> ! {
          mystic-fast sdat --transfer-list PATH --output PATH\n  \
          mystic-fast extract-ext4 --image IMG --output DIR\n  \
          mystic-fast ext4-cat --image IMG --path PATH --output PATH\n  \
-         mystic-fast extract-f2fs --image IMG --output DIR"
+         mystic-fast extract-f2fs --image IMG --output DIR\n  \
+         mystic-fast extract-apex-payload --apex PATH --output PATH\n  \
+         mystic-fast patch-jar --input PATH --output PATH --patch CLS:METH:NEW_HEX[:OLD_HEX]..."
     );
     process::exit(2);
 }
@@ -419,6 +421,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 usage();
             };
             mystic_fast::f2fs_read::extract_f2fs(&image, &output).map_err(io_or_msg)?;
+        }
+        "extract-apex-payload" => {
+            let mut apex: Option<PathBuf> = None;
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--apex" => apex = Some(PathBuf::from(next_val(&mut args, "--apex"))),
+                    "--output" => output = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    _ => usage(),
+                }
+            }
+            let (Some(apex), Some(output)) = (apex, output) else {
+                usage();
+            };
+            let ok = mystic_fast::zip_ops::extract_apex_payload(&apex, &output).map_err(io_or_msg)?;
+            if !ok {
+                process::exit(4);
+            }
+        }
+        "patch-jar" => {
+            let mut input: Option<PathBuf> = None;
+            let mut output: Option<PathBuf> = None;
+            let mut patches: Vec<String> = Vec::new();
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--input" => input = Some(PathBuf::from(next_val(&mut args, "--input"))),
+                    "--output" => output = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    "--patch" => patches.push(next_val(&mut args, "--patch")),
+                    _ => usage(),
+                }
+            }
+            let (Some(input), Some(output)) = (input, output) else {
+                usage();
+            };
+            if patches.is_empty() {
+                usage();
+            }
+            let ok = mystic_fast::zip_ops::patch_jar(&input, &output, &patches).map_err(io_or_msg)?;
+            if !ok {
+                process::exit(4);
+            }
         }
         _ => usage(),
     }

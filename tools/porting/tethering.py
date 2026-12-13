@@ -34,6 +34,25 @@ def apply_bpf_patches(
 
 
 def extract_tethering_apex_payload(apex_path: str, out_img: str) -> bool:
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        res = subprocess.run(
+            [
+                fast_helper,
+                "extract-apex-payload",
+                "--apex",
+                apex_path,
+                "--output",
+                out_img,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return True
+        if res.returncode == 4:
+            return False
+
     try:
         with zipfile.ZipFile(apex_path, "r") as zf:
             names = set(zf.namelist())
@@ -321,6 +340,26 @@ def patch_jar_methods_insns(
     patches: list[tuple[str, str, bytes, bytes | None]],
 ) -> bytes | None:
     """Batch-patch classes*.dex inside a JAR in a single pass."""
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        with tempfile.TemporaryDirectory(prefix="jar_patch_") as tmp:
+            in_jar = os.path.join(tmp, "in.jar")
+            out_jar = os.path.join(tmp, "out.jar")
+            with open(in_jar, "wb") as f:
+                f.write(jar_bytes)
+            cmd = [fast_helper, "patch-jar", "--input", in_jar, "--output", out_jar]
+            for cls_desc, meth, new_i, old_i in patches:
+                spec = f"{cls_desc}:{meth}:{new_i.hex()}"
+                if old_i is not None:
+                    spec += f":{old_i.hex()}"
+                cmd += ["--patch", spec]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.isfile(out_jar):
+                with open(out_jar, "rb") as f:
+                    return f.read()
+            if res.returncode == 4:
+                return None
+
     src_buf = io.BytesIO(jar_bytes)
     dst_buf = io.BytesIO()
     fast_helper = fsops._find_fast_helper()

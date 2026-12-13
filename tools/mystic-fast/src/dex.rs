@@ -291,16 +291,14 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn patch_dex_cli(
-    dex_paths: &[std::path::PathBuf],
-    patch_specs: &[String],
-) -> Result<(), String> {
-    struct OwnedPatch {
-        class_desc: String,
-        method_name: String,
-        new_insns: Vec<u8>,
-        old_insns: Option<Vec<u8>>,
-    }
+pub struct OwnedPatch {
+    pub class_desc: String,
+    pub method_name: String,
+    pub new_insns: Vec<u8>,
+    pub old_insns: Option<Vec<u8>>,
+}
+
+pub fn parse_patches(patch_specs: &[String]) -> Result<Vec<OwnedPatch>, String> {
     let mut owned = Vec::with_capacity(patch_specs.len());
     for spec in patch_specs {
         let parts: Vec<&str> = spec.split(':').collect();
@@ -320,6 +318,10 @@ pub fn patch_dex_cli(
             _ => return Err(format!("invalid --patch spec: {spec}")),
         }
     }
+    Ok(owned)
+}
+
+pub fn patch_dex_bytes(dex: &mut [u8], owned: &[OwnedPatch]) -> bool {
     let patches: Vec<DexPatch<'_>> = owned
         .iter()
         .map(|o| DexPatch {
@@ -329,11 +331,18 @@ pub fn patch_dex_cli(
             old_insns: o.old_insns.as_deref(),
         })
         .collect();
+    patch_dex_insns(dex, &patches)
+}
 
+pub fn patch_dex_cli(
+    dex_paths: &[std::path::PathBuf],
+    patch_specs: &[String],
+) -> Result<(), String> {
+    let owned = parse_patches(patch_specs)?;
     let mut any = false;
     for path in dex_paths {
         let mut buf = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if patch_dex_insns(&mut buf, &patches) {
+        if patch_dex_bytes(&mut buf, &owned) {
             fs::write(path, &buf).map_err(|e| format!("write {}: {e}", path.display()))?;
             println!("{}", path.display());
             any = true;

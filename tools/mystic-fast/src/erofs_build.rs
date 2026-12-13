@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::erofs::RawLCluster;
 use crate::ext4::{
-    collect_tree, FastErofsReader, FileContexts, FsConfig, Node, NodeKind, BLOCK_SIZE,
-    EXT4_FT_DIR, EXT4_FT_REG_FILE, EXT4_FT_SYMLINK,
+    collect_tree, FastErofsReader, FastFileData, FileContexts, FsConfig, Node, NodeKind,
+    BLOCK_SIZE, EXT4_FT_DIR, EXT4_FT_REG_FILE, EXT4_FT_SYMLINK,
 };
 
 const EROFS_SUPER_OFFSET: u64 = 1024;
@@ -17,6 +18,7 @@ const EROFS_FEATURE_COMPAT_MTIME: u32 = 0x0002;
 const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0001;
 
 const EROFS_LAYOUT_FLAT_PLAIN: u8 = 0;
+const EROFS_LAYOUT_COMPRESSED_FULL: u8 = 1;
 const EROFS_LAYOUT_COMPRESSED_COMPACT: u8 = 3;
 const EROFS_XATTR_INDEX_SECURITY: u8 = 6;
 const EROFS_INODE_EXTENDED_SIZE: usize = 64;
@@ -103,26 +105,83 @@ fn build_dir_blocks(entries: &mut [(u64, u8, &[u8])]) -> Vec<[u8; BLOCK_SIZE]> {
 enum FileEncoding {
     Empty,
     FlatPlain { start_blk: u32 },
-    Compressed { compressed_blks: u32, map: Vec<u8> },
+    Compressed { layout: u8, compressed_blks: u32, map: Vec<u8> },
 }
 
-fn compress_file_blocks(data: &[u8]) -> (Vec<u8>, Vec<bool>) {
+fn compress_file_blocks(data: &[u8], scratch: &mut [u8]) -> (Vec<u8>, Vec<bool>, bool) {
     let num_chunks = data.len().div_ceil(BLOCK_SIZE);
     let mut out = vec![0u8; num_chunks * BLOCK_SIZE];
     let mut is_compressed = vec![false; num_chunks];
+    let mut any_compressed = false;
 
-    for (idx, chunk) in data.chunks(BLOCK_SIZE).enumerate() {
-        let comp = lz4_flex::block::compress(chunk);
-        let blk_dst = &mut out[idx * BLOCK_SIZE..(idx + 1) * BLOCK_SIZE];
-        if comp.len() <= BLOCK_SIZE - 4 {
-            let pad = BLOCK_SIZE - comp.len();
-            blk_dst[pad..].copy_from_slice(&comp);
-            is_compressed[idx] = true;
-        } else {
+    if data.len() >= 1024 * 1024 {
+        let max_comp = lz4_flex::block::get_maximum_output_size(BLOCK_SIZE);
+        out.par_chunks_mut(BLOCK_SIZE)
+            .zip(data.par_chunks(BLOCK_SIZE))
+            .zip(is_compressed.par_iter_mut())
+            .for_each_init(
+                || vec![0u8; max_comp],
+                |local_scratch, ((blk_dst, chunk), flag)| {
+                    if let Ok(comp_len) = lz4_flex::block::compress_into(chunk, local_scratch) {
+                        if comp_len <= BLOCK_SIZE - 4 {
+                            let pad = BLOCK_SIZE - comp_len;
+                            blk_dst[pad..].copy_from_slice(&local_scratch[..comp_len]);
+                            *flag = true;
+                            return;
+                        }
+                    }
+                    blk_dst[..chunk.len()].copy_from_slice(chunk);
+                },
+            );
+        any_compressed = is_compressed.iter().any(|&c| c);
+    } else {
+        for (idx, chunk) in data.chunks(BLOCK_SIZE).enumerate() {
+            let blk_dst = &mut out[idx * BLOCK_SIZE..(idx + 1) * BLOCK_SIZE];
+            if let Ok(comp_len) = lz4_flex::block::compress_into(chunk, scratch) {
+                if comp_len <= BLOCK_SIZE - 4 {
+                    let pad = BLOCK_SIZE - comp_len;
+                    blk_dst[pad..].copy_from_slice(&scratch[..comp_len]);
+                    is_compressed[idx] = true;
+                    any_compressed = true;
+                    continue;
+                }
+            }
             blk_dst[..chunk.len()].copy_from_slice(chunk);
         }
     }
-    (out, is_compressed)
+    (out, is_compressed, any_compressed)
+}
+
+fn encode_full_map_from_raw(start_blk: u32, lclusters: &[RawLCluster]) -> Vec<u8> {
+    let n = lclusters.len();
+    let mut out = vec![0u8; 8 + n * 8];
+    // Pre-compute next non-NONHEAD index for delta[1].
+    let mut next_head = vec![n; n];
+    let mut cur_next = n;
+    for i in (0..n).rev() {
+        if lclusters[i].ltype != 2 {
+            cur_next = i;
+        }
+        next_head[i] = cur_next;
+    }
+
+    let mut last_head = 0usize;
+    for (i, lc) in lclusters.iter().enumerate() {
+        let base = 8 + i * 8;
+        write_u16(&mut out, base, lc.ltype & 3);
+        if lc.ltype == 2 {
+            let d0 = (i - last_head) as u16;
+            let d1 = next_head[i].saturating_sub(i) as u16;
+            write_u16(&mut out, base + 2, 0);
+            write_u16(&mut out, base + 4, d0);
+            write_u16(&mut out, base + 6, d1);
+        } else {
+            last_head = i;
+            write_u16(&mut out, base + 2, lc.clusterofs & 0x0FFF);
+            write_u32(&mut out, base + 4, start_blk + lc.pcluster_offset);
+        }
+    }
+    out
 }
 
 fn encode_compact_4b_map(start_blk: u32, is_compressed: &[bool]) -> Vec<u8> {
@@ -200,7 +259,7 @@ pub fn build_erofs(
     let mut file_encodings: Vec<FileEncoding> = (0..nodes.len())
         .map(|_| FileEncoding::Empty)
         .collect();
-    let file_indices: Vec<usize> = nodes
+    let mut file_indices: Vec<usize> = nodes
         .iter()
         .enumerate()
         .filter_map(|(i, n)| match n.kind {
@@ -208,8 +267,19 @@ pub fn build_erofs(
             _ => None,
         })
         .collect();
+    file_indices.sort_by(|&a, &b| {
+        let sa = match nodes[a].kind {
+            NodeKind::File { size, .. } => size,
+            _ => 0,
+        };
+        let sb = match nodes[b].kind {
+            NodeKind::File { size, .. } => size,
+            _ => 0,
+        };
+        sb.cmp(&sa)
+    });
 
-    const BATCH_BYTES: u64 = 64 * 1024 * 1024;
+    const BATCH_BYTES: u64 = 128 * 1024 * 1024;
     let mut b_start = 0;
     while b_start < file_indices.len() {
         let mut b_end = b_start;
@@ -225,50 +295,96 @@ pub fn build_erofs(
         }
 
         let batch = &file_indices[b_start..b_end];
-        let processed: Vec<(usize, Vec<u8>, bool)> = batch
+        let max_comp_len = lz4_flex::block::get_maximum_output_size(BLOCK_SIZE);
+        enum EncodedFile {
+            Plain(Vec<u8>),
+            CompressedFlags(Vec<u8>, Vec<bool>),
+            CompressedRaw(Vec<u8>, Vec<RawLCluster>),
+        }
+        let processed: Vec<(usize, EncodedFile)> = batch
             .par_iter()
-            .map(|&idx| {
-                if let NodeKind::File { ref host_path, size } = nodes[idx].kind {
-                    let mut raw = fast_erofs
-                        .as_ref()
-                        .and_then(|fe| {
+            .map_init(
+                || vec![0u8; max_comp_len],
+                |scratch, &idx| {
+                    if let NodeKind::File { ref host_path, size } = nodes[idx].kind {
+                        let fast_data = fast_erofs.as_ref().and_then(|fe| {
                             host_path
                                 .strip_prefix(source_dir)
                                 .ok()
-                                .and_then(|rel| fe.read_unmodified(rel, size))
-                        })
-                        .map(Ok)
-                        .unwrap_or_else(|| fs::read(host_path))?;
-                    let (blk_data, flags) = compress_file_blocks(&raw);
-                    if flags.iter().all(|&c| c) {
-                        Ok((idx, blk_data, true))
+                                .and_then(|rel| fe.read_unmodified_fast(rel, size))
+                        });
+                        match fast_data {
+                            Some(FastFileData::RawCompressed { blocks, lclusters }) => {
+                                Ok((idx, EncodedFile::CompressedRaw(blocks, lclusters)))
+                            }
+                            Some(FastFileData::FlatPlain(blocks)) => {
+                                Ok((idx, EncodedFile::Plain(blocks)))
+                            }
+                            Some(FastFileData::Uncompressed(mut raw)) => {
+                                let (blk_data, flags, any_compressed) =
+                                    compress_file_blocks(&raw, scratch);
+                                if any_compressed {
+                                    Ok((idx, EncodedFile::CompressedFlags(blk_data, flags)))
+                                } else {
+                                    let padded = raw.len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+                                    raw.resize(padded, 0);
+                                    Ok((idx, EncodedFile::Plain(raw)))
+                                }
+                            }
+                            None => {
+                                let mut raw = fs::read(host_path)?;
+                                let (blk_data, flags, any_compressed) =
+                                    compress_file_blocks(&raw, scratch);
+                                if any_compressed {
+                                    Ok((idx, EncodedFile::CompressedFlags(blk_data, flags)))
+                                } else {
+                                    let padded = raw.len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+                                    raw.resize(padded, 0);
+                                    Ok((idx, EncodedFile::Plain(raw)))
+                                }
+                            }
+                        }
                     } else {
-                        let padded = raw.len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
-                        raw.resize(padded, 0);
-                        Ok((idx, raw, false))
+                        unreachable!()
                     }
-                } else {
-                    unreachable!()
-                }
-            })
+                },
+            )
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(|e| format!("failed to read/compress source file: {e}"))?;
 
-        for (idx, blk_data, all_compressed) in processed {
-            let num_blks = (blk_data.len() / BLOCK_SIZE) as u32;
-            let start_blk = next_blk;
-            writer.write_all(&blk_data).map_err(|e| e.to_string())?;
-            next_blk += num_blks;
-
-            if all_compressed {
-                let flags = vec![true; num_blks as usize];
-                let map = encode_compact_4b_map(start_blk, &flags);
-                file_encodings[idx] = FileEncoding::Compressed {
-                    compressed_blks: num_blks,
-                    map,
-                };
-            } else {
-                file_encodings[idx] = FileEncoding::FlatPlain { start_blk };
+        for (idx, enc) in processed {
+            match enc {
+                EncodedFile::Plain(blk_data) => {
+                    let num_blks = (blk_data.len() / BLOCK_SIZE) as u32;
+                    let start_blk = next_blk;
+                    writer.write_all(&blk_data).map_err(|e| e.to_string())?;
+                    next_blk += num_blks;
+                    file_encodings[idx] = FileEncoding::FlatPlain { start_blk };
+                }
+                EncodedFile::CompressedFlags(blk_data, flags) => {
+                    let num_blks = (blk_data.len() / BLOCK_SIZE) as u32;
+                    let start_blk = next_blk;
+                    writer.write_all(&blk_data).map_err(|e| e.to_string())?;
+                    next_blk += num_blks;
+                    let map = encode_compact_4b_map(start_blk, &flags);
+                    file_encodings[idx] = FileEncoding::Compressed {
+                        layout: EROFS_LAYOUT_COMPRESSED_COMPACT,
+                        compressed_blks: num_blks,
+                        map,
+                    };
+                }
+                EncodedFile::CompressedRaw(blk_data, lclusters) => {
+                    let num_blks = (blk_data.len() / BLOCK_SIZE) as u32;
+                    let start_blk = next_blk;
+                    writer.write_all(&blk_data).map_err(|e| e.to_string())?;
+                    next_blk += num_blks;
+                    let map = encode_full_map_from_raw(start_blk, &lclusters);
+                    file_encodings[idx] = FileEncoding::Compressed {
+                        layout: EROFS_LAYOUT_COMPRESSED_FULL,
+                        compressed_blks: num_blks,
+                        map,
+                    };
+                }
             }
         }
         b_start = b_end;
@@ -371,8 +487,10 @@ pub fn build_erofs(
                     (EROFS_LAYOUT_FLAT_PLAIN, *size, *start_blk, 1)
                 }
                 FileEncoding::Compressed {
-                    compressed_blks, ..
-                } => (EROFS_LAYOUT_COMPRESSED_COMPACT, *size, *compressed_blks, 1),
+                    layout,
+                    compressed_blks,
+                    ..
+                } => (*layout, *size, *compressed_blks, 1),
             },
         };
 

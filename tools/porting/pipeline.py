@@ -175,25 +175,25 @@ def patch_selinux(ctx: PatchContext) -> None:
     )
     plat_file_contexts = os.path.join(system, "etc/selinux/plat_file_contexts")
 
-    for i in clean:
-        fsops.drop_lines(plat_property_contexts, i)
-        fsops.drop_lines(plat_file_contexts, i)
+    clean_pat = "|".join(clean)
+    fsops.drop_lines(plat_property_contexts, clean_pat)
+    fsops.drop_lines(plat_file_contexts, clean_pat)
 
-        if system_ext and os.path.exists(
-            os.path.join(system_ext, "etc/selinux")
-        ):
-            fsops.drop_lines(
-                os.path.join(
-                    system_ext, "etc/selinux/system_ext_property_contexts"
-                ),
-                i,
-            )
+    if system_ext and os.path.exists(
+        os.path.join(system_ext, "etc/selinux")
+    ):
+        fsops.drop_lines(
+            os.path.join(
+                system_ext, "etc/selinux/system_ext_property_contexts"
+            ),
+            clean_pat,
+        )
 
-        if os.path.exists(os.path.join(product, "etc/selinux")):
-            fsops.drop_lines(
-                os.path.join(product, "etc/selinux/product_property_contexts"),
-                i,
-            )
+    if os.path.exists(os.path.join(product, "etc/selinux")):
+        fsops.drop_lines(
+            os.path.join(product, "etc/selinux/product_property_contexts"),
+            clean_pat,
+        )
 
     if system_ext:
         fsops.drop_lines(

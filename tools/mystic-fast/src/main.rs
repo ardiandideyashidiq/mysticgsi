@@ -12,7 +12,9 @@ fn usage() -> ! {
          mystic-fast populate-ext4 --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC] [--erofs-layer PREFIX=IMG]... [--upper-dir DIR]...\n  \
          mystic-fast build-erofs --image IMG --source DIR [--fs-config DIR] [--file-contexts FILE] [--timestamp SEC] [--erofs-layer PREFIX=IMG]... [--upper-dir DIR]...\n  \
          mystic-fast erofs-index --image IMG\n  \
-         mystic-fast erofs-cat --image IMG --path PATH"
+         mystic-fast erofs-cat --image IMG --path PATH\n  \
+         mystic-fast scan-cpu-features PATH...\n  \
+         mystic-fast patch-dex --dex FILE... --patch CLS:METH:NEW_HEX[:OLD_HEX]..."
     );
     process::exit(2);
 }
@@ -203,6 +205,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .map_err(io_or_msg)?;
             }
+        }
+        "scan-cpu-features" => {
+            let paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            if paths.is_empty() {
+                usage();
+            }
+            mystic_fast::isa::scan_cpu_features_cli(&paths);
+        }
+        "patch-dex" => {
+            let mut dex_paths: Vec<PathBuf> = Vec::new();
+            let mut patches: Vec<String> = Vec::new();
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--dex" => dex_paths.push(PathBuf::from(next_val(&mut args, "--dex"))),
+                    "--patch" => patches.push(next_val(&mut args, "--patch")),
+                    _ => usage(),
+                }
+            }
+            if dex_paths.is_empty() || patches.is_empty() {
+                usage();
+            }
+            mystic_fast::dex::patch_dex_cli(&dex_paths, &patches).map_err(io_or_msg)?;
         }
         _ => usage(),
     }

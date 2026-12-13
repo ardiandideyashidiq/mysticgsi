@@ -529,7 +529,7 @@ class RomPorter:
     def _warn_cpu_features(self) -> None:
         self.cpu_warning = ""
         system = self._get_system_root()
-        found = {}
+        candidates: list[tuple[str, str]] = []
         for relative_path in (
             "bin/init",
             "bin/bootstrap/linker64",
@@ -540,8 +540,41 @@ class RomPorter:
             "bin/surfaceflinger",
         ):
             path = os.path.join(system, relative_path)
-            if not os.path.lexists(path) or fsops.islink(path):
-                continue
+            if os.path.lexists(path) and not fsops.islink(path):
+                candidates.append((relative_path, path))
+        if not candidates:
+            return
+
+        found = {}
+        fast_helper = fsops._find_fast_helper()
+        if fast_helper:
+            import subprocess
+
+            res = subprocess.run(
+                [fast_helper, "scan-cpu-features", *(p for _, p in candidates)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                rel_by_path = {p: rel for rel, p in candidates}
+                for line in res.stdout.splitlines():
+                    if "\t" not in line:
+                        continue
+                    p, val = line.split("\t", 1)
+                    rel = rel_by_path.get(p)
+                    if not rel:
+                        continue
+                    if val == "ERR":
+                        self.log(
+                            f"Warning: could not check CPU instructions in "
+                            f"system/{rel}"
+                        )
+                    elif val:
+                        for feature in sorted(val.split(",")):
+                            found.setdefault(feature, f"system/{rel}")
+                candidates = []
+
+        for relative_path, path in candidates:
             features = find_cpu_features(path)
             if features is None:
                 self.log(

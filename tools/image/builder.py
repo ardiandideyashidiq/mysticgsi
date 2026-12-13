@@ -344,7 +344,9 @@ def build_erofs_image(
 
     _prepare_source(source_dir, mount_point)
     fast_helper = fsops._find_fast_helper()
-    use_fast = bool(fast_helper and compressor == "lz4" and mount_point == "/")
+    use_fast = bool(
+        fast_helper and compressor in ("lz4", "lz4hc") and mount_point == "/"
+    )
     if not use_fast:
         _strip_host_xattrs(source_dir)
 
@@ -363,7 +365,7 @@ def build_erofs_image(
         _fs_config_root(source_dir, work_dir, partition_dirs)
     ).resolve().as_posix()
     if use_fast:
-        log("Creating lz4-compressed EROFS filesystem with mystic-fast")
+        log(f"Creating {compressor}-compressed EROFS filesystem with mystic-fast")
         fast_cmd = [
             fast_helper,
             "build-erofs",

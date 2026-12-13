@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use regex::Regex;
+use regex::RegexSet;
 
-use crate::erofs::ErofsImage;
+use crate::erofs::{
+    ErofsImage, RawLCluster, LAYOUT_COMPRESSED_COMPACT, LAYOUT_FLAT_PLAIN,
+};
 
 pub(crate) const BLOCK_SIZE: usize = 4096;
 const EXT4_SUPER_OFFSET: u64 = 1024;
@@ -174,22 +176,30 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 struct ContextRule {
-    re: Regex,
+    anchored: String,
     file_type: Option<u8>,
     context: String,
     is_exact: bool,
     prefix_len: usize,
+    is_literal: bool,
+    pat: String,
 }
 
 pub(crate) struct FileContexts {
+    exact: HashMap<String, Vec<(Option<u8>, String)>>,
     rules: Vec<ContextRule>,
+    regex_set: RegexSet,
 }
 
 impl FileContexts {
     pub(crate) fn load(path: Option<&Path>) -> Result<Self, String> {
-        let mut rules = Vec::new();
+        let mut raw_rules = Vec::new();
         let Some(p) = path else {
-            return Ok(Self { rules });
+            return Ok(Self {
+                exact: HashMap::new(),
+                rules: Vec::new(),
+                regex_set: RegexSet::empty(),
+            });
         };
         let content = fs::read_to_string(p)
             .map_err(|e| format!("failed to read file_contexts {}: {e}", p.display()))?;
@@ -216,41 +226,68 @@ impl FileContexts {
                 continue;
             }
             let anchored = format!("^(?:{pat})$");
-            let Ok(re) = Regex::new(&anchored) else {
+            if regex::Regex::new(&anchored).is_err() {
                 continue;
-            };
+            }
             let is_exact = !pat.contains(['*', '?', '[', '(', '|', '+', '{']);
+            let is_literal = is_exact && !pat.contains(['.', '^', '$', '\\']);
             let prefix_len = pat
                 .chars()
                 .take_while(|c| !matches!(c, '*' | '?' | '[' | '(' | '|' | '+' | '{' | '.'))
                 .count();
-            rules.push(ContextRule {
-                re,
+            raw_rules.push(ContextRule {
+                anchored,
                 file_type: ftype,
                 context: ctx.to_string(),
                 is_exact,
                 prefix_len,
+                is_literal,
+                pat: pat.to_string(),
             });
         }
         // Sort by specificity (exact first, then longest literal prefix, keeping later rules higher priority).
-        rules.reverse();
-        rules.sort_by(|a, b| {
+        raw_rules.reverse();
+        raw_rules.sort_by(|a, b| {
             b.is_exact
                 .cmp(&a.is_exact)
                 .then_with(|| b.prefix_len.cmp(&a.prefix_len))
         });
-        Ok(Self { rules })
+
+        let mut exact: HashMap<String, Vec<(Option<u8>, String)>> = HashMap::new();
+        let mut rules = Vec::with_capacity(raw_rules.len());
+        let mut patterns = Vec::with_capacity(raw_rules.len());
+        for r in raw_rules {
+            if r.is_literal {
+                exact
+                    .entry(r.pat)
+                    .or_default()
+                    .push((r.file_type, r.context));
+            } else {
+                patterns.push(r.anchored.clone());
+                rules.push(r);
+            }
+        }
+        let regex_set = RegexSet::new(&patterns)
+            .map_err(|e| format!("failed to compile file_contexts RegexSet: {e}"))?;
+        Ok(Self {
+            exact,
+            rules,
+            regex_set,
+        })
     }
 
     pub(crate) fn lookup(&self, abs_path: &str, ftype: u8) -> Option<&str> {
-        for r in &self.rules {
-            if let Some(ft) = r.file_type {
-                if ft != ftype {
-                    continue;
+        if let Some(entries) = self.exact.get(abs_path) {
+            for (ft, ctx) in entries {
+                if ft.is_none_or(|t| t == ftype) {
+                    return Some(ctx.as_str());
                 }
             }
-            if r.re.is_match(abs_path) {
-                return Some(&r.context);
+        }
+        for idx in self.regex_set.matches(abs_path) {
+            let r = &self.rules[idx];
+            if r.file_type.is_none_or(|t| t == ftype) {
+                return Some(r.context.as_str());
             }
         }
         None
@@ -985,15 +1022,31 @@ fn collect_upper_paths(root: &Path, dir: &Path, out: &mut HashSet<String>) {
     }
 }
 
+pub(crate) enum FastFileData {
+    RawCompressed {
+        blocks: Vec<u8>,
+        lclusters: Vec<RawLCluster>,
+    },
+    FlatPlain(Vec<u8>),
+    Uncompressed(Vec<u8>),
+}
+
 impl FastErofsReader {
     pub(crate) fn open(layer_specs: &[(String, PathBuf)], upper_dirs: &[PathBuf]) -> Result<Self, String> {
-        let mut layers = Vec::with_capacity(layer_specs.len());
+        let parsed: Result<Vec<_>, String> = layer_specs
+            .par_iter()
+            .map(|(prefix, img_path)| {
+                let erofs = ErofsImage::open(img_path)?;
+                let entries = erofs.walk_all()?;
+                Ok((prefix.trim_end_matches('/').to_string(), erofs, entries))
+            })
+            .collect();
+        let parsed = parsed?;
+
+        let mut layers = Vec::with_capacity(parsed.len());
         let mut index = HashMap::new();
-        for (prefix, img_path) in layer_specs {
-            let erofs = ErofsImage::open(img_path)?;
-            let entries = erofs.walk_all()?;
+        for (norm_prefix, erofs, entries) in parsed {
             let layer_idx = layers.len();
-            let norm_prefix = prefix.trim_end_matches('/');
             for e in entries {
                 if (e.mode & 0o170000) != 0o100000 {
                     continue;
@@ -1005,7 +1058,7 @@ impl FastErofsReader {
                 };
                 index.insert(full_path, (layer_idx, e.nid));
             }
-            layers.push((norm_prefix.to_string(), erofs));
+            layers.push((norm_prefix, erofs));
         }
         let mut overridden = HashSet::new();
         for up in upper_dirs {
@@ -1016,6 +1069,50 @@ impl FastErofsReader {
             index,
             overridden,
         })
+    }
+
+    pub(crate) fn read_unmodified_fast(
+        &self,
+        rel_path: &Path,
+        expected_size: u64,
+    ) -> Option<FastFileData> {
+        let rel_str = rel_path.to_string_lossy();
+        if self.overridden.contains(rel_str.as_ref()) {
+            return None;
+        }
+        let abs_path = format!("/{rel_str}");
+        let &(layer_idx, nid) = self.index.get(&abs_path)?;
+        let (prefix, erofs) = &self.layers[layer_idx];
+        let layer_rel = if prefix.is_empty() {
+            rel_str.as_ref()
+        } else {
+            abs_path
+                .strip_prefix(prefix)
+                .map(|s| s.trim_start_matches('/'))
+                .unwrap_or(rel_str.as_ref())
+        };
+        if self.overridden.contains(layer_rel) {
+            return None;
+        }
+        let inode = erofs.read_inode(nid).ok()?;
+        if inode.size != expected_size {
+            return None;
+        }
+        if inode.layout == LAYOUT_COMPRESSED_COMPACT {
+            if let Some((blocks, lclusters)) = erofs.read_raw_compressed(&inode) {
+                return Some(FastFileData::RawCompressed { blocks, lclusters });
+            }
+        } else if inode.layout == LAYOUT_FLAT_PLAIN {
+            if let Some(blocks) = erofs.read_raw_flat_plain(&inode) {
+                return Some(FastFileData::FlatPlain(blocks));
+            }
+        }
+        let data = erofs.read_file(&inode).ok()?;
+        if data.len() as u64 == expected_size {
+            Some(FastFileData::Uncompressed(data))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn read_unmodified(&self, rel_path: &Path, expected_size: u64) -> Option<Vec<u8>> {

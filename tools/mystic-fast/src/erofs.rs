@@ -12,6 +12,9 @@ const EROFS_LAYOUT_COMPRESSED_FULL: u8 = 1;
 const EROFS_LAYOUT_FLAT_INLINE: u8 = 2;
 const EROFS_LAYOUT_COMPRESSED_COMPACT: u8 = 3;
 
+pub const LAYOUT_FLAT_PLAIN: u8 = EROFS_LAYOUT_FLAT_PLAIN;
+pub const LAYOUT_COMPRESSED_COMPACT: u8 = EROFS_LAYOUT_COMPRESSED_COMPACT;
+
 const EROFS_INCOMPAT_ZERO_PADDING: u32 = 0x0001;
 const EROFS_ADVISE_COMPACTED_2B: u16 = 0x0001;
 
@@ -268,6 +271,78 @@ impl ErofsImage {
         }
     }
 
+    pub fn read_raw_flat_plain(&self, inode: &ErofsInode) -> Option<Vec<u8>> {
+        if inode.layout != EROFS_LAYOUT_FLAT_PLAIN || self.block_size != 4096 {
+            return None;
+        }
+        let num_blks = (inode.size as usize).div_ceil(self.block_size);
+        let start = (inode.raw_blkaddr as usize) * self.block_size;
+        let end = start + num_blks * self.block_size;
+        let slice = self.mmap.get(start..end)?;
+        Some(slice.to_vec())
+    }
+
+    pub fn read_raw_compressed(&self, inode: &ErofsInode) -> Option<(Vec<u8>, Vec<RawLCluster>)> {
+        if inode.layout != EROFS_LAYOUT_COMPRESSED_COMPACT
+            || inode.size == 0
+            || self.block_size != 4096
+            || !self.zero_padding
+        {
+            return None;
+        }
+        let m_pos = (inode.pos + inode.inode_size + inode.xattr_size + 7) & !7;
+        let hdr = self.mmap.get(m_pos..m_pos + 8)?;
+        let h_advise = read_u16(hdr, 4);
+        let h_alg = hdr[6];
+        let lclusterbits = 12 + (hdr[7] & 0x07) as usize;
+        if (h_alg & 0x0F) != 0 || lclusterbits != 12 || (h_advise & !EROFS_ADVISE_COMPACTED_2B) != 0
+        {
+            return None;
+        }
+        let lclustersize = 1usize << lclusterbits;
+        let total_lclusters = (inode.size as usize).div_ceil(lclustersize);
+        let ext_base = m_pos + 8;
+        let compacted_2b = (h_advise & EROFS_ADVISE_COMPACTED_2B) != 0;
+        let lclusters = self
+            .decode_compact_lclusters(ext_base, total_lclusters, compacted_2b, lclusterbits, h_advise)
+            .ok()?;
+
+        let mut pcluster_count = 0u32;
+        for lc in &lclusters {
+            if lc.ltype == Z_EROFS_LCLUSTER_TYPE_HEAD2 || lc.compressedblks > 1 {
+                return None;
+            }
+            if lc.ltype != Z_EROFS_LCLUSTER_TYPE_NONHEAD {
+                pcluster_count += 1;
+            }
+        }
+        if pcluster_count == 0 {
+            return None;
+        }
+
+        let mut blocks = Vec::with_capacity((pcluster_count as usize) * self.block_size);
+        let mut raw_lclusters = Vec::with_capacity(lclusters.len());
+        let mut cur_pcluster = 0u32;
+        for lc in lclusters {
+            let pcluster_offset = if lc.ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
+                0
+            } else {
+                let b_start = (lc.blkaddr as usize) * self.block_size;
+                let blk = self.mmap.get(b_start..b_start + self.block_size)?;
+                blocks.extend_from_slice(blk);
+                let off = cur_pcluster;
+                cur_pcluster += 1;
+                off
+            };
+            raw_lclusters.push(RawLCluster {
+                ltype: lc.ltype,
+                clusterofs: lc.clusterofs,
+                pcluster_offset,
+            });
+        }
+        Some((blocks, raw_lclusters))
+    }
+
     pub fn read_file(&self, inode: &ErofsInode) -> Result<Vec<u8>, String> {
         match inode.layout {
             EROFS_LAYOUT_FLAT_PLAIN | EROFS_LAYOUT_FLAT_INLINE => self.read_flat(inode),
@@ -282,7 +357,7 @@ impl ErofsImage {
         if inode.size == 0 {
             return Ok(Vec::new());
         }
-        let m_pos = inode.pos + inode.inode_size + inode.xattr_size;
+        let m_pos = (inode.pos + inode.inode_size + inode.xattr_size + 7) & !7;
         let hdr = self.mmap.get(m_pos..m_pos + 8).ok_or("z_erofs header OOB")?;
         let h_advise = read_u16(hdr, 4);
         let h_alg = hdr[6];
@@ -511,6 +586,12 @@ impl ErofsImage {
         }
         Ok(entries)
     }
+}
+
+pub struct RawLCluster {
+    pub ltype: u16,
+    pub clusterofs: u16,
+    pub pcluster_offset: u32,
 }
 
 struct LCluster {

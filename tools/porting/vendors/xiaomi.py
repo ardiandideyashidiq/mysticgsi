@@ -8,6 +8,7 @@ from ..framework import edit_framework
 from ..tethering import (
     apply_bpf_patches,
     patch_jar_method_insns,
+    patch_jar_methods_insns,
     prepare_tethering_bpf_compat,
     prepare_tethering_jar_compat,
 )
@@ -336,18 +337,19 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
     if not os.path.isfile(jar_path):
         return
     with open(jar_path, "rb") as f:
-        patched = f.read()
-    changed = False
-    for cls_desc, method, insns in (
+        raw = f.read()
+    patches = [
         (
             "Lcom/android/server/camera/CameraActivitySceneMode;",
             "decideActivitySceneMode",
             b"\x0e\x00",
+            None,
         ),
         (
             "Lcom/android/server/camera/CameraActivitySceneMode;",
             "initSystemBooted",
             b"\x0e\x00",
+            None,
         ),
         # BrightnessSynchronizer.brightnessFloatToInt() on HyperOS returns
         # 14-bit (14..16383), while LightsService's 8-bit fallback masks
@@ -374,6 +376,7 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
                 "12f0"      # const/4 v0, -1
                 "0f00"      # return v0
             ),
+            None,
         ),
         # Non-Xiaomi vendors do not set persist.vendor.sys.fp.vendor,
         # causing FingerprintServiceStubImpl.isFpHardwareDetected() to
@@ -383,13 +386,11 @@ def _patch_camera_activity_scene_mode(ctx: PatchContext) -> None:
             "FingerprintServiceStubImpl;",
             "isFpHardwareDetected",
             b"\x12\x10\x0f\x00",
+            None,
         ),
-    ):
-        cand = patch_jar_method_insns(patched, cls_desc, method, insns)
-        if cand is not None:
-            patched = cand
-            changed = True
-    if not changed:
+    ]
+    patched = patch_jar_methods_insns(raw, patches)
+    if patched is None:
         return
     with open(jar_path, "wb") as f:
         f.write(patched)
@@ -677,6 +678,7 @@ def after_rom_patches(ctx: PatchContext) -> None:
     _patch_persistent_data_block(ctx)
     _patch_camera_activity_scene_mode(ctx)
     _patch_miui_framework_haptics(ctx)
+
     _patch_gpu_meminfo_bpf(ctx)
     _patch_netd(ctx)
     _drop_hyper_bpfloader_reboot(ctx)

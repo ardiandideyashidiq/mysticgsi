@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 import struct
+import subprocess
 import tempfile
 import zipfile
 import zlib
@@ -139,11 +140,31 @@ def _read_uleb128(buf: bytes, pos: int) -> tuple[int, int]:
         shift += 7
 
 
-def _dex_string(buf: bytes, string_ids_off: int, idx: int) -> str:
+def _dex_str_bytes(buf: bytes, string_ids_off: int, idx: int) -> bytes:
     off = struct.unpack_from("<I", buf, string_ids_off + idx * 4)[0]
     _, pos = _read_uleb128(buf, off)
     end = buf.index(0, pos)
-    return buf[pos:end].decode("utf-8", "replace")
+    return buf[pos:end]
+
+
+def _dex_string(buf: bytes, string_ids_off: int, idx: int) -> str:
+    return _dex_str_bytes(buf, string_ids_off, idx).decode("utf-8", "replace")
+
+
+def _find_dex_str_idx(
+    buf: bytes, str_cnt: int, str_off: int, target: bytes
+) -> int | None:
+    lo, hi = 0, str_cnt
+    while lo < hi:
+        mid = (lo + hi) // 2
+        val = _dex_str_bytes(buf, str_off, mid)
+        if val < target:
+            lo = mid + 1
+        elif val > target:
+            hi = mid
+        else:
+            return mid
+    return None
 
 
 def patch_dex_method_insns(
@@ -160,17 +181,33 @@ def patch_dex_method_insns(
         or len(new_insns) % 2 != 0
     ):
         return None
-    str_off = struct.unpack_from("<I", dex_bytes, 60)[0]
-    type_off = struct.unpack_from("<I", dex_bytes, 68)[0]
+    str_cnt, str_off = struct.unpack_from("<II", dex_bytes, 56)
+    type_cnt, type_off = struct.unpack_from("<II", dex_bytes, 64)
     meth_off = struct.unpack_from("<I", dex_bytes, 92)[0]
     cls_cnt, cls_off = struct.unpack_from("<II", dex_bytes, 96)
+
+    cls_str_idx = _find_dex_str_idx(
+        dex_bytes, str_cnt, str_off, class_desc.encode("utf-8")
+    )
+    name_str_idx = _find_dex_str_idx(
+        dex_bytes, str_cnt, str_off, method_name.encode("utf-8")
+    )
+    if cls_str_idx is None or name_str_idx is None:
+        return None
+
+    target_type_idx = None
+    for tid in range(type_cnt):
+        if struct.unpack_from("<I", dex_bytes, type_off + tid * 4)[0] == cls_str_idx:
+            target_type_idx = tid
+            break
+    if target_type_idx is None:
+        return None
 
     for i in range(cls_cnt):
         c_idx, _, _, _, _, _, data_off, _ = struct.unpack_from(
             "<8I", dex_bytes, cls_off + i * 32
         )
-        t_str = struct.unpack_from("<I", dex_bytes, type_off + c_idx * 4)[0]
-        if _dex_string(dex_bytes, str_off, t_str) != class_desc:
+        if c_idx != target_type_idx:
             continue
         if data_off == 0:
             return None
@@ -193,7 +230,7 @@ def patch_dex_method_insns(
             _, _, name_idx = struct.unpack_from(
                 "<HHI", dex_bytes, meth_off + m_idx * 8
             )
-            if _dex_string(dex_bytes, str_off, name_idx) != method_name:
+            if name_idx != name_str_idx:
                 continue
             if code_off == 0:
                 return None
@@ -233,6 +270,91 @@ def patch_dex_method_return_false(
     )
 
 
+def patch_jar_methods_insns(
+    jar_bytes: bytes,
+    patches: list[tuple[str, str, bytes, bytes | None]],
+) -> bytes | None:
+    """Batch-patch classes*.dex inside a JAR in a single pass."""
+    src_buf = io.BytesIO(jar_bytes)
+    dst_buf = io.BytesIO()
+    fast_helper = fsops._find_fast_helper()
+    patched_dex: dict[str, bytes] = {}
+    any_patched = False
+
+    with zipfile.ZipFile(src_buf, "r") as zin:
+        infos = zin.infolist()
+        dex_infos = [
+            info
+            for info in infos
+            if info.filename.startswith("classes")
+            and info.filename.endswith(".dex")
+        ]
+        if fast_helper and dex_infos:
+            with tempfile.TemporaryDirectory(prefix="dex_patch_") as tmp:
+                cmd = [fast_helper, "patch-dex"]
+                dex_paths: list[tuple[str, str]] = []
+                for info in dex_infos:
+                    p = os.path.join(tmp, info.filename)
+                    with open(p, "wb") as f:
+                        f.write(zin.read(info.filename))
+                    cmd += ["--dex", p]
+                    dex_paths.append((info.filename, p))
+                for cls_desc, meth, new_i, old_i in patches:
+                    spec = f"{cls_desc}:{meth}:{new_i.hex()}"
+                    if old_i is not None:
+                        spec += f":{old_i.hex()}"
+                    cmd += ["--patch", spec]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode == 0:
+                    changed_set = {
+                        line.strip()
+                        for line in res.stdout.splitlines()
+                        if line.strip()
+                    }
+                    for fname, p in dex_paths:
+                        if p in changed_set:
+                            with open(p, "rb") as f:
+                                patched_dex[fname] = f.read()
+                            any_patched = True
+
+        with zipfile.ZipFile(dst_buf, "w") as zout:
+            for info in infos:
+                if info.filename in patched_dex:
+                    data = patched_dex[info.filename]
+                else:
+                    data = zin.read(info.filename)
+                    if (
+                        not fast_helper
+                        and info.filename.startswith("classes")
+                        and info.filename.endswith(".dex")
+                    ):
+                        for cls_desc, meth, new_i, old_i in patches:
+                            cand = patch_dex_method_insns(
+                                data, cls_desc, meth, new_i, old_i
+                            )
+                            if cand is not None:
+                                data = cand
+                                any_patched = True
+                out_info = zipfile.ZipInfo(
+                    info.filename, date_time=info.date_time
+                )
+                out_info.compress_type = info.compress_type
+                out_info.external_attr = info.external_attr
+                if info.compress_type == zipfile.ZIP_STORED:
+                    # ART mmap-loads uncompressed DEX entries and rejects
+                    # JARs whose Stored DEX data is not 4-byte aligned.
+                    hdr_end = (
+                        dst_buf.tell()
+                        + 30
+                        + len(info.filename.encode("utf-8"))
+                    )
+                    out_info.extra = b"\x00" * ((-hdr_end) % 4)
+                zout.writestr(out_info, data)
+    if not any_patched:
+        return None
+    return dst_buf.getvalue()
+
+
 def patch_jar_method_insns(
     jar_bytes: bytes,
     class_desc: str,
@@ -241,39 +363,9 @@ def patch_jar_method_insns(
     old_insns: bytes | None = None,
 ) -> bytes | None:
     """Patch classes*.dex inside a JAR at class_desc->method_name."""
-    src_buf = io.BytesIO(jar_bytes)
-    dst_buf = io.BytesIO()
-    patched = False
-    with zipfile.ZipFile(src_buf, "r") as zin, zipfile.ZipFile(
-        dst_buf, "w"
-    ) as zout:
-        for info in zin.infolist():
-            data = zin.read(info.filename)
-            if (
-                not patched
-                and info.filename.startswith("classes")
-                and info.filename.endswith(".dex")
-            ):
-                cand = patch_dex_method_insns(
-                    data, class_desc, method_name, new_insns, old_insns
-                )
-                if cand is not None:
-                    data = cand
-                    patched = True
-            out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-            out_info.compress_type = info.compress_type
-            out_info.external_attr = info.external_attr
-            if info.compress_type == zipfile.ZIP_STORED:
-                # ART mmap-loads uncompressed DEX entries and rejects
-                # JARs whose Stored DEX data is not 4-byte aligned.
-                hdr_end = (
-                    dst_buf.tell() + 30 + len(info.filename.encode("utf-8"))
-                )
-                out_info.extra = b"\x00" * ((-hdr_end) % 4)
-            zout.writestr(out_info, data)
-    if not patched:
-        return None
-    return dst_buf.getvalue()
+    return patch_jar_methods_insns(
+        jar_bytes, [(class_desc, method_name, new_insns, old_insns)]
+    )
 
 
 def patch_jar_method_return_false(

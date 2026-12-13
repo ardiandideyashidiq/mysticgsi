@@ -4,7 +4,10 @@ from typing import List, Optional, Tuple
 import io
 import lzma
 import os
+import subprocess
 import tempfile
+
+import fsops
 
 try:
     import brotli
@@ -139,6 +142,25 @@ def _apply_commands(commands, data, output_img_path: str):
 
 
 def sdat_to_img(transfer_list_path: str, output_img_path: str) -> bool:
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        res = subprocess.run(
+            [
+                fast_helper,
+                "sdat",
+                "--transfer-list",
+                transfer_list_path,
+                "--output",
+                output_img_path,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return os.path.isfile(output_img_path) and os.path.getsize(output_img_path) > 0
+        if res.returncode == 4:
+            return False
+
     prefix = transfer_list_path[: -len(".transfer.list")]
     commands = _parse_transfer_list(transfer_list_path)
     pieces = find_new_dat(prefix)

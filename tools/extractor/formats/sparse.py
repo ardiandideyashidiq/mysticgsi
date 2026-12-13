@@ -3,7 +3,10 @@
 from typing import List, Optional, Tuple, Union
 import os
 import struct
+import subprocess
 import tempfile
+
+import fsops
 
 SPARSE_HEADER_MAGIC = 0xED26FF3A
 SPARSE_HEADER_FORMAT = "<I4H4I"
@@ -169,6 +172,23 @@ def unsparse(
         input_files = [input_files]
     if not input_files or not all(map(os.path.isfile, input_files)):
         return False
+
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper and buffer_size >= 4:
+        cmd = [fast_helper, "unsparse", "--output", output_file]
+        if supplied is not None:
+            cmd.append("--supplied")
+        cmd.extend(input_files)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            if supplied is not None:
+                for line in res.stdout.splitlines():
+                    if ":" in line:
+                        left, right = line.split(":", 1)
+                        supplied.append((int(left), int(right)))
+            return os.path.isfile(output_file) and os.path.getsize(output_file) > 0
+        if res.returncode == 4:
+            return False
 
     out_dir = os.path.dirname(output_file)
     if out_dir:

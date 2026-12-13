@@ -6,7 +6,10 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import tempfile
+
+import fsops
 
 from ...fs.detect import detect_filesystem
 from . import sparse
@@ -281,6 +284,27 @@ def unpack_super(
     """Extract dynamic partitions from a raw or sparse super.img."""
     if not os.path.isfile(super_path):
         return []
+
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        cmd = [
+            fast_helper,
+            "unpack-super",
+            "--super",
+            super_path,
+            "--output",
+            output_dir,
+        ]
+        if target_partitions is not None:
+            cmd.extend(["--partitions", ",".join(sorted(target_partitions))])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            extracted_fast = [line for line in res.stdout.splitlines() if line]
+            if logger:
+                for path in extracted_fast:
+                    name = os.path.splitext(os.path.basename(path))[0]
+                    logger(f"Extracted partition {name}")
+            return extracted_fast
 
     os.makedirs(output_dir, exist_ok=True)
     temp_raw = None

@@ -7,6 +7,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+brotli-decompressor = "5.0"
 bzip2 = "0.5"
 getrandom = "0.2"
 lz4_flex = "0.11"

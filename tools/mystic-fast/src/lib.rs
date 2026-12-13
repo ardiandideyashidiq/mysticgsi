@@ -6,3 +6,6 @@ pub mod ext4;
 pub mod fsops;
 pub mod isa;
 pub mod payload;
+pub mod sdat;
+pub mod sparse;
+pub mod super_img;

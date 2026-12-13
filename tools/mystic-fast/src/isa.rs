@@ -184,7 +184,7 @@ pub fn scan_cpu_features_cli(paths: &[std::path::PathBuf]) {
     }
 }
 
-pub fn scan_32bit_programs_cli(bin_dirs: &[std::path::PathBuf]) {
+pub fn scan_32bit_programs(bin_dirs: &[std::path::PathBuf]) -> Vec<String> {
     let mut candidates = Vec::new();
     for dir in bin_dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -224,7 +224,11 @@ pub fn scan_32bit_programs_cli(bin_dirs: &[std::path::PathBuf]) {
         .collect();
     found.sort();
     found.dedup();
-    for name in found {
+    found
+}
+
+pub fn scan_32bit_programs_cli(bin_dirs: &[std::path::PathBuf]) {
+    for name in scan_32bit_programs(bin_dirs) {
         println!("{name}");
     }
 }
@@ -241,25 +245,13 @@ mod tests {
 
         std::fs::write(dir.join("app32"), b"\x7fELF\x01\x01").unwrap();
         std::fs::write(dir.join("linker"), b"\x7fELF\x01\x01").unwrap();
+        std::fs::write(dir.join("linker_asan"), b"\x7fELF\x01\x01").unwrap();
         std::fs::write(dir.join("daemon64"), b"\x7fELF\x02\x01").unwrap();
         std::fs::write(dir.join("legacy"), b"\x7fELF\x01\x01").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("legacy"), dir.join("legacy_link")).unwrap();
 
-        let entries: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                let n = e.file_name();
-                let s = n.to_str().unwrap();
-                !s.ends_with("32") && s != "linker" && s != "linker_asan"
-            })
-            .filter(|e| {
-                let mut f = File::open(e.path()).unwrap();
-                let mut hdr = [0u8; 5];
-                f.read_exact(&mut hdr).is_ok() && hdr == *b"\x7fELF\x01"
-            })
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["legacy"]);
+        assert_eq!(scan_32bit_programs(std::slice::from_ref(&dir)), vec!["legacy"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

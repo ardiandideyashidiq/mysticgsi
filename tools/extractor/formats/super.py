@@ -295,7 +295,7 @@ def unpack_super(
             "--output",
             output_dir,
         ]
-        if target_partitions is not None:
+        if target_partitions:
             cmd.extend(["--partitions", ",".join(sorted(target_partitions))])
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0:

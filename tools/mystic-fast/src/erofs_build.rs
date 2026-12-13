@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -221,8 +223,10 @@ pub fn build_erofs(
     } else {
         Some(FastErofsReader::open(erofs_layers, upper_dirs)?)
     };
+    let t_erofs = t0.elapsed();
     let fs_cfg = FsConfig::load(fs_config_dir);
     let fc = FileContexts::load(file_contexts_path)?;
+    let t_cfg = t0.elapsed();
 
     let (r_uid, r_gid, r_mode, r_caps) = fs_cfg.lookup("", true, false);
     let r_selinux = fc.lookup("/", EXT4_FT_DIR).map(str::to_string);
@@ -246,6 +250,22 @@ pub fn build_erofs(
     if let NodeKind::Dir { ref mut children } = nodes[0].kind {
         *children = root_children;
     }
+
+    let t_walk = t0.elapsed();
+    let total_file_bytes: u64 = nodes
+        .iter()
+        .filter_map(|n| match n.kind {
+            NodeKind::File { size, .. } => Some(size),
+            _ => None,
+        })
+        .sum();
+    eprintln!(
+        "[build-erofs] Walked {} nodes ({:.1} MB) in {:.2}s (erofs_open={:.2}s)",
+        nodes.len(),
+        total_file_bytes as f64 / (1024.0 * 1024.0),
+        (t_walk - t_cfg).as_secs_f64(),
+        t_erofs.as_secs_f64(),
+    );
 
     let file = File::create(output_image)
         .map_err(|e| format!("failed to create {}: {e}", output_image.display()))?;
@@ -280,6 +300,15 @@ pub fn build_erofs(
     });
 
     const BATCH_BYTES: u64 = 128 * 1024 * 1024;
+    let total_files = file_indices.len();
+    let done_files = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let raw_hits = AtomicUsize::new(0);
+    let plain_hits = AtomicUsize::new(0);
+    let recomp_hits = AtomicUsize::new(0);
+    let fallback_hits = AtomicUsize::new(0);
+    let t_data_start = Instant::now();
+    let last_log = Mutex::new(t_data_start);
     let mut b_start = 0;
     while b_start < file_indices.len() {
         let mut b_end = b_start;
@@ -313,14 +342,17 @@ pub fn build_erofs(
                                 .ok()
                                 .and_then(|rel| fe.read_unmodified_fast(rel, size))
                         });
-                        match fast_data {
+                        let res = match fast_data {
                             Some(FastFileData::RawCompressed { blocks, lclusters }) => {
+                                raw_hits.fetch_add(1, Ordering::Relaxed);
                                 Ok((idx, EncodedFile::CompressedRaw(blocks, lclusters)))
                             }
                             Some(FastFileData::FlatPlain(blocks)) => {
+                                plain_hits.fetch_add(1, Ordering::Relaxed);
                                 Ok((idx, EncodedFile::Plain(blocks)))
                             }
                             Some(FastFileData::Uncompressed(mut raw)) => {
+                                recomp_hits.fetch_add(1, Ordering::Relaxed);
                                 let (blk_data, flags, any_compressed) =
                                     compress_file_blocks(&raw, scratch);
                                 if any_compressed {
@@ -332,6 +364,7 @@ pub fn build_erofs(
                                 }
                             }
                             None => {
+                                fallback_hits.fetch_add(1, Ordering::Relaxed);
                                 let mut raw = fs::read(host_path)?;
                                 let (blk_data, flags, any_compressed) =
                                     compress_file_blocks(&raw, scratch);
@@ -343,7 +376,30 @@ pub fn build_erofs(
                                     Ok((idx, EncodedFile::Plain(raw)))
                                 }
                             }
+                        };
+                        let files = done_files.fetch_add(1, Ordering::Relaxed) + 1;
+                        let bytes = done_bytes.fetch_add(size, Ordering::Relaxed) + size;
+                        if let Ok(mut guard) = last_log.try_lock() {
+                            if guard.elapsed().as_secs() >= 2 {
+                                let elapsed = t_data_start.elapsed().as_secs_f64();
+                                let mb = bytes as f64 / (1024.0 * 1024.0);
+                                let total_mb = total_file_bytes as f64 / (1024.0 * 1024.0);
+                                let pct = if total_file_bytes > 0 {
+                                    (bytes as f64 * 100.0) / total_file_bytes as f64
+                                } else {
+                                    100.0
+                                };
+                                eprintln!(
+                                    "[build-erofs] Packing data: {:.0}/{:.0} MB ({:.0}%, {files}/{total_files} files, {:.0} MB/s)",
+                                    mb,
+                                    total_mb,
+                                    pct,
+                                    mb / elapsed.max(0.001),
+                                );
+                                *guard = Instant::now();
+                            }
                         }
+                        res
                     } else {
                         unreachable!()
                     }
@@ -390,6 +446,16 @@ pub fn build_erofs(
         b_start = b_end;
     }
     let t_data = t0.elapsed();
+    eprintln!(
+        "[build-erofs] Packed {:.1} MB -> {:.1} MB in {:.2}s (raw={}, plain={}, recomp={}, fallback={}); writing metadata...",
+        total_file_bytes as f64 / (1024.0 * 1024.0),
+        (u64::from(next_blk) * BLOCK_SIZE as u64) as f64 / (1024.0 * 1024.0),
+        (t_data - t_walk).as_secs_f64(),
+        raw_hits.load(Ordering::Relaxed),
+        plain_hits.load(Ordering::Relaxed),
+        recomp_hits.load(Ordering::Relaxed),
+        fallback_hits.load(Ordering::Relaxed),
+    );
 
     // 2. Write symlinks.
     let mut symlink_blks: HashMap<usize, u32> = HashMap::new();

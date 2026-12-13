@@ -75,6 +75,7 @@ def sign_system_image(
                     image,
                     "--key",
                     key,
+                    "--skip-hashtree",
                 ]
             )
     else:

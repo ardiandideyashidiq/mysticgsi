@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -705,7 +705,7 @@ impl Ext4Image {
         self.file.write_all(data)
     }
 
-    fn write_blocks_coalesced(&mut self, blks: &[u32], data: &[u8]) -> io::Result<()> {
+    fn write_blocks_at(file: &File, blks: &[u32], data: &[u8]) -> io::Result<()> {
         debug_assert_eq!(blks.len() * BLOCK_SIZE, data.len());
         let mut i = 0;
         while i < blks.len() {
@@ -714,10 +714,10 @@ impl Ext4Image {
             while i + run < blks.len() && blks[i + run] == start_blk + run as u32 {
                 run += 1;
             }
-            self.file
-                .seek(SeekFrom::Start(u64::from(start_blk) * BLOCK_SIZE as u64))?;
-            self.file
-                .write_all(&data[i * BLOCK_SIZE..(i + run) * BLOCK_SIZE])?;
+            file.write_all_at(
+                &data[i * BLOCK_SIZE..(i + run) * BLOCK_SIZE],
+                u64::from(start_blk) * BLOCK_SIZE as u64,
+            )?;
             i += run;
         }
         Ok(())
@@ -1200,7 +1200,8 @@ pub fn populate_ext4(
             .map_err(|e| e.to_string())?;
     }
 
-    // Batch-read regular files in parallel and write their blocks sequentially.
+    // Pre-allocate data blocks sequentially for all regular files, then read/decompress
+    // and pwrite directly to disjoint block ranges in parallel (no batch_buf double-copy).
     let file_indices: Vec<usize> = nodes
         .iter()
         .enumerate()
@@ -1210,60 +1211,38 @@ pub fn populate_ext4(
         })
         .collect();
 
-    const BATCH_BYTES: u64 = 64 * 1024 * 1024;
-    let mut b_start = 0;
-    while b_start < file_indices.len() {
-        let mut b_end = b_start;
-        let mut acc = 0u64;
-        while b_end < file_indices.len() {
-            if let NodeKind::File { size, .. } = nodes[file_indices[b_end]].kind {
-                if acc > 0 && acc + size > BATCH_BYTES {
-                    break;
-                }
-                acc += size;
-            }
-            b_end += 1;
+    for &idx in &file_indices {
+        if let NodeKind::File { size, .. } = nodes[idx].kind {
+            let num_blks = (size as usize).div_ceil(BLOCK_SIZE);
+            nodes[idx].data_blocks = img.alloc_blocks(num_blks).map_err(|e| e.to_string())?;
         }
-
-        let batch = &file_indices[b_start..b_end];
-        let contents: Vec<(usize, Vec<u8>)> = batch
-            .par_iter()
-            .map(|&idx| {
-                if let NodeKind::File { ref host_path, size } = nodes[idx].kind {
-                    let mut buf = fast_erofs
-                        .as_ref()
-                        .and_then(|fe| {
-                            host_path
-                                .strip_prefix(source_dir)
-                                .ok()
-                                .and_then(|rel| fe.read_unmodified(rel, size))
-                        })
-                        .map(Ok)
-                        .unwrap_or_else(|| fs::read(host_path))?;
-                    let padded = (size as usize).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
-                    buf.resize(padded, 0);
-                    Ok((idx, buf))
-                } else {
-                    unreachable!()
-                }
-            })
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|e| format!("failed to read source file: {e}"))?;
-
-        // Coalesce contiguous blocks across all files in this batch into a single write buffer.
-        let mut batch_blks: Vec<u32> = Vec::new();
-        let mut batch_buf: Vec<u8> = Vec::new();
-        for (idx, buf) in contents {
-            let num_blks = buf.len() / BLOCK_SIZE;
-            let blks = img.alloc_blocks(num_blks).map_err(|e| e.to_string())?;
-            batch_blks.extend_from_slice(&blks);
-            batch_buf.extend_from_slice(&buf);
-            nodes[idx].data_blocks = blks;
-        }
-        img.write_blocks_coalesced(&batch_blks, &batch_buf)
-            .map_err(|e| e.to_string())?;
-        b_start = b_end;
     }
+
+    let img_file = &img.file;
+    file_indices
+        .par_iter()
+        .try_for_each(|&idx| -> Result<(), String> {
+            if let NodeKind::File { ref host_path, size } = nodes[idx].kind {
+                let mut buf = fast_erofs
+                    .as_ref()
+                    .and_then(|fe| {
+                        host_path
+                            .strip_prefix(source_dir)
+                            .ok()
+                            .and_then(|rel| fe.read_unmodified(rel, size))
+                    })
+                    .map(Ok)
+                    .unwrap_or_else(|| fs::read(host_path))
+                    .map_err(|e| format!("failed to read source file: {e}"))?;
+                let padded = (size as usize).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+                buf.resize(padded, 0);
+                Ext4Image::write_blocks_at(img_file, &nodes[idx].data_blocks, &buf)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            } else {
+                unreachable!()
+            }
+        })?;
     let t_data = t0.elapsed();
 
     // Allocate and write directory blocks and long symlinks.

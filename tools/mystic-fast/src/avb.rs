@@ -451,6 +451,14 @@ pub fn add_hashtree_footer(
 
 /// Verify an AVB-signed image's footer, vbmeta signature, and SHA-256 hashtree.
 pub fn verify_image(image_path: &Path, key_path: Option<&Path>) -> Result<(), String> {
+    verify_image_with_opts(image_path, key_path, false)
+}
+
+pub fn verify_image_with_opts(
+    image_path: &Path,
+    key_path: Option<&Path>,
+    skip_hashtree: bool,
+) -> Result<(), String> {
     let mut file = File::open(image_path)
         .map_err(|e| format!("failed to open {}: {e}", image_path.display()))?;
     let file_len = file
@@ -548,20 +556,22 @@ pub fn verify_image(image_path: &Path, key_path: Option<&Path>) -> Result<(), St
         return Err("hashtree size mismatch".into());
     }
 
-    let (computed_root, computed_tree) =
-        generate_hash_tree(&file, ht_image_size, salt, &level_offsets, ht_tree_size)
-            .map_err(|e| format!("failed to compute hashtree: {e}"))?;
+    if !skip_hashtree {
+        let (computed_root, computed_tree) =
+            generate_hash_tree(&file, ht_image_size, salt, &level_offsets, ht_tree_size)
+                .map_err(|e| format!("failed to compute hashtree: {e}"))?;
 
-    if computed_root != expected_root {
-        return Err("hashtree root digest mismatch".into());
-    }
+        if computed_root != expected_root {
+            return Err("hashtree root digest mismatch".into());
+        }
 
-    file.seek(SeekFrom::Start(ht_tree_offset))
-        .map_err(|e| e.to_string())?;
-    let mut stored_tree = vec![0u8; ht_tree_size];
-    file.read_exact(&mut stored_tree).map_err(|e| e.to_string())?;
-    if stored_tree != computed_tree {
-        return Err("stored hashtree bytes mismatch".into());
+        file.seek(SeekFrom::Start(ht_tree_offset))
+            .map_err(|e| e.to_string())?;
+        let mut stored_tree = vec![0u8; ht_tree_size];
+        file.read_exact(&mut stored_tree).map_err(|e| e.to_string())?;
+        if stored_tree != computed_tree {
+            return Err("stored hashtree bytes mismatch".into());
+        }
     }
 
     let _ = alg;

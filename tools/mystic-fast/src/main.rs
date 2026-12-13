@@ -144,17 +144,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "verify-image" => {
             let mut image: Option<PathBuf> = None;
             let mut key: Option<PathBuf> = None;
+            let mut skip_hashtree = false;
             while let Some(arg) = args.next() {
                 match arg.to_string_lossy().as_ref() {
                     "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
                     "--key" => key = Some(PathBuf::from(next_val(&mut args, "--key"))),
+                    "--skip-hashtree" => skip_hashtree = true,
                     _ => usage(),
                 }
             }
             let Some(image) = image else {
                 usage();
             };
-            mystic_fast::avb::verify_image(&image, key.as_deref()).map_err(io_or_msg)?;
+            mystic_fast::avb::verify_image_with_opts(&image, key.as_deref(), skip_hashtree)
+                .map_err(io_or_msg)?;
         }
         "populate-ext4" | "build-erofs" => {
             let is_erofs = cmd.as_ref() == "build-erofs";

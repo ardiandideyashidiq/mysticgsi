@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use bzip2::read::BzDecoder;
@@ -465,19 +467,8 @@ impl Drop for TempGuard {
     }
 }
 
-fn write_zeros(out: &mut File, offset: u64, mut remaining: u64) -> io::Result<()> {
-    static ZEROS: [u8; 256 * 1024] = [0u8; 256 * 1024];
-    out.seek(SeekFrom::Start(offset))?;
-    while remaining > 0 {
-        let chunk = (remaining as usize).min(ZEROS.len());
-        out.write_all(&ZEROS[..chunk])?;
-        remaining -= chunk as u64;
-    }
-    Ok(())
-}
-
-fn write_op_data(
-    out: &mut File,
+fn write_op_data_at(
+    out: &File,
     op: &InstallOperation,
     data: &[u8],
     block_size: u64,
@@ -499,52 +490,11 @@ fn write_op_data(
     for ext in &op.dst_extents {
         let size = (ext.num_blocks.unwrap() * block_size) as usize;
         let start = ext.start_block.unwrap() * block_size;
-        out.seek(SeekFrom::Start(start))?;
         let end = (pos + size).min(data.len());
-        let slice = if pos < data.len() {
-            &data[pos..end]
-        } else {
-            &[]
-        };
-        out.write_all(slice)?;
-        if slice.len() < size {
-            let pad = size - slice.len();
-            static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
-            let mut rem = pad;
-            while rem > 0 {
-                let n = rem.min(ZEROS.len());
-                out.write_all(&ZEROS[..n])?;
-                rem -= n;
-            }
+        if pos < data.len() {
+            out.write_all_at(&data[pos..end], start)?;
         }
         pos += size;
-    }
-    Ok(())
-}
-
-fn flush_batch(
-    batch: &mut Vec<(&InstallOperation, Vec<u8>)>,
-    out: &mut File,
-    block_size: u64,
-) -> Result<(), PayloadErr> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let decoded: Vec<Result<Vec<u8>, PayloadErr>> = batch
-        .par_iter()
-        .map(|(op, raw)| {
-            if !op.data_sha256_hash.is_empty() {
-                let digest = Sha256::digest(raw);
-                if digest.as_slice() != op.data_sha256_hash.as_slice() {
-                    return Err(PayloadErr::Fatal("Operation data SHA-256 mismatch".into()));
-                }
-            }
-            decode_op(op.op_type.unwrap(), raw)
-        })
-        .collect();
-    for ((op, _), res) in batch.drain(..).zip(decoded) {
-        let buf = res?;
-        write_op_data(out, op, &buf, block_size)?;
     }
     Ok(())
 }
@@ -650,75 +600,127 @@ pub fn extract_payload(
 
     fs::create_dir_all(output_dir)?;
     let pid = std::process::id();
-    let mut extracted = Vec::new();
+    let payload_file = &f;
 
-    for (idx, part) in selected.iter().enumerate() {
-        let name = part.partition_name.as_deref().unwrap();
-        let tmp_path = output_dir.join(format!(".payload-{pid}-{idx}.img"));
-        let mut guard = TempGuard {
-            path: tmp_path.clone(),
-            keep: false,
-        };
-        {
-            let mut out = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&tmp_path)?;
-            let mut max_end: u64 = 0;
-            let mut batch: Vec<(&InstallOperation, Vec<u8>)> = Vec::with_capacity(16);
-            let mut batch_bytes: usize = 0;
+    let results: Vec<Result<Option<PathBuf>, PayloadErr>> = selected
+        .par_iter()
+        .enumerate()
+        .map(|(idx, part)| {
+            let name = part.partition_name.as_deref().unwrap();
+            let tmp_path = output_dir.join(format!(".payload-{pid}-{idx}.img"));
+            let mut guard = TempGuard {
+                path: tmp_path.clone(),
+                keep: false,
+            };
+            {
+                let out = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&tmp_path)?;
+                let max_end: u64 = part
+                    .operations
+                    .iter()
+                    .flat_map(|op| op.dst_extents.iter())
+                    .map(|ext| (ext.start_block.unwrap() + ext.num_blocks.unwrap()) * bs)
+                    .max()
+                    .unwrap_or(0);
+                let final_len = part
+                    .new_partition_info
+                    .as_ref()
+                    .and_then(|i| i.size)
+                    .unwrap_or(max_end);
+                out.set_len(final_len)?;
 
-            for op in &part.operations {
-                for ext in &op.dst_extents {
-                    let end = (ext.start_block.unwrap() + ext.num_blocks.unwrap()) * bs;
-                    if end > max_end {
-                        max_end = end;
+                // Process runs of non-zero ops in parallel with pwrite; OP_ZERO/OP_DISCARD
+                // act as ordering barriers so a later zero clears any earlier replace.
+                let mut run_start = 0usize;
+                for (op_idx, op) in part.operations.iter().enumerate() {
+                    let is_zero = matches!(op.op_type.unwrap(), OP_ZERO | OP_DISCARD);
+                    if is_zero {
+                        if run_start < op_idx {
+                            part.operations[run_start..op_idx]
+                                .par_iter()
+                                .try_for_each_init(
+                                    Vec::new,
+                                    |raw, op| -> Result<(), PayloadErr> {
+                                        let len = op.data_length as usize;
+                                        raw.resize(len, 0);
+                                        payload_file.read_exact_at(
+                                            &mut raw[..len],
+                                            data_offset + op.data_offset,
+                                        )?;
+                                        if !op.data_sha256_hash.is_empty() {
+                                            let digest = Sha256::digest(&raw[..len]);
+                                            if digest.as_slice() != op.data_sha256_hash.as_slice() {
+                                                return Err(PayloadErr::Fatal(
+                                                    "Operation data SHA-256 mismatch".into(),
+                                                ));
+                                            }
+                                        }
+                                        let decoded =
+                                            decode_op(op.op_type.unwrap(), &raw[..len])?;
+                                        write_op_data_at(&out, op, &decoded, bs)?;
+                                        Ok(())
+                                    },
+                                )?;
+                        }
+                        static ZEROS: [u8; 256 * 1024] = [0u8; 256 * 1024];
+                        for ext in &op.dst_extents {
+                            let mut off = ext.start_block.unwrap() * bs;
+                            let mut rem = ext.num_blocks.unwrap() * bs;
+                            while rem > 0 {
+                                let n = (rem as usize).min(ZEROS.len());
+                                out.write_all_at(&ZEROS[..n], off)?;
+                                off += n as u64;
+                                rem -= n as u64;
+                            }
+                        }
+                        run_start = op_idx + 1;
                     }
                 }
-                let op_type = op.op_type.unwrap();
-                if matches!(op_type, OP_ZERO | OP_DISCARD) {
-                    flush_batch(&mut batch, &mut out, bs)?;
-                    batch_bytes = 0;
-                    for ext in &op.dst_extents {
-                        write_zeros(
-                            &mut out,
-                            ext.start_block.unwrap() * bs,
-                            ext.num_blocks.unwrap() * bs,
-                        )?;
-                    }
-                    continue;
-                }
-                f.seek(SeekFrom::Start(data_offset + op.data_offset))?;
-                let mut raw = vec![0u8; op.data_length as usize];
-                f.read_exact(&mut raw)?;
-                batch_bytes += raw.len();
-                batch.push((op, raw));
-                if batch.len() >= 16 || batch_bytes >= 32 * 1024 * 1024 {
-                    flush_batch(&mut batch, &mut out, bs)?;
-                    batch_bytes = 0;
+                if run_start < part.operations.len() {
+                    part.operations[run_start..]
+                        .par_iter()
+                        .try_for_each_init(Vec::new, |raw, op| -> Result<(), PayloadErr> {
+                            let len = op.data_length as usize;
+                            raw.resize(len, 0);
+                            payload_file
+                                .read_exact_at(&mut raw[..len], data_offset + op.data_offset)?;
+                            if !op.data_sha256_hash.is_empty() {
+                                let digest = Sha256::digest(&raw[..len]);
+                                if digest.as_slice() != op.data_sha256_hash.as_slice() {
+                                    return Err(PayloadErr::Fatal(
+                                        "Operation data SHA-256 mismatch".into(),
+                                    ));
+                                }
+                            }
+                            let decoded = decode_op(op.op_type.unwrap(), &raw[..len])?;
+                            write_op_data_at(&out, op, &decoded, bs)?;
+                            Ok(())
+                        })?;
                 }
             }
-            flush_batch(&mut batch, &mut out, bs)?;
 
-            let final_len = part
-                .new_partition_info
-                .as_ref()
-                .and_then(|i| i.size)
-                .unwrap_or(max_end);
-            out.set_len(final_len)?;
-            out.flush()?;
-        }
+            if let Some(info) = &part.new_partition_info {
+                verify_output(&tmp_path, info, name)?;
+            }
+            let out_path = output_dir.join(format!("{name}.img"));
+            fs::rename(&tmp_path, &out_path)?;
+            guard.keep = true;
+            if fs::metadata(&out_path)?.len() > 0 {
+                Ok(Some(out_path))
+            } else {
+                Ok(None)
+            }
+        })
+        .collect();
 
-        if let Some(info) = &part.new_partition_info {
-            verify_output(&tmp_path, info, name)?;
-        }
-        let out_path = output_dir.join(format!("{name}.img"));
-        fs::rename(&tmp_path, &out_path)?;
-        guard.keep = true;
-        if fs::metadata(&out_path)?.len() > 0 {
-            extracted.push(out_path);
+    let mut extracted = Vec::with_capacity(results.len());
+    for res in results {
+        if let Some(path) = res? {
+            extracted.push(path);
         }
     }
 
@@ -728,6 +730,7 @@ pub fn extract_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use bzip2::write::BzEncoder;
     use bzip2::Compression as BzComp;
     use xz2::write::XzEncoder;

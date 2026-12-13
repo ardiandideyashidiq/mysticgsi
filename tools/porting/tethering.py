@@ -83,43 +83,89 @@ def prepare_tethering_bpf_compat(
             return False
 
         staged: list[tuple[str, str, int]] = []
-        try:
-            with Ext4Filesystem(payload_img) as ext4:
-                for apex_rel, (sys_rel, mode, patches, stub_sym) in (
-                    patch_set.items()
+        fast_helper = fsops._find_fast_helper()
+        if fast_helper:
+            import subprocess
+
+            all_ok = True
+            for apex_rel, (sys_rel, mode, patches, stub_sym) in (
+                patch_set.items()
+            ):
+                tmp_bin = os.path.join(tmp, os.path.basename(sys_rel))
+                res = subprocess.run(
+                    [
+                        fast_helper,
+                        "ext4-cat",
+                        "--image",
+                        payload_img,
+                        "--path",
+                        apex_rel,
+                        "--output",
+                        tmp_bin,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode != 0:
+                    all_ok = False
+                    break
+                with open(tmp_bin, "rb") as chk_f:
+                    patched = apply_bpf_patches(chk_f.read(), patches)
+                if patched is None:
+                    ctx.log(
+                        f"tethering bpf compat: pattern not found "
+                        f"in {apex_rel}, skipping"
+                    )
+                    return False
+                with open(tmp_bin, "wb") as out_f:
+                    out_f.write(patched)
+                if stub_sym and not patch_elf_symbol(
+                    ctx, tmp_bin, stub_sym, "00008052c0035fd6"
                 ):
-                    inode = ext4.lookup(apex_rel)
-                    if not inode or not inode.is_file:
-                        ctx.log(
-                            f"tethering bpf compat: {apex_rel} missing "
-                            "in APEX, skipping"
-                        )
-                        return False
-                    tmp_bin = os.path.join(
-                        tmp, os.path.basename(sys_rel)
-                    )
-                    with open(tmp_bin, "wb") as out_f:
-                        ext4.write_file(inode, out_f)
-                    with open(tmp_bin, "rb") as chk_f:
-                        patched = apply_bpf_patches(chk_f.read(), patches)
-                    if patched is None:
-                        ctx.log(
-                            f"tethering bpf compat: pattern not found "
-                            f"in {apex_rel}, skipping"
-                        )
-                        return False
-                    with open(tmp_bin, "wb") as out_f:
-                        out_f.write(patched)
-                    if stub_sym and not patch_elf_symbol(
-                        ctx, tmp_bin, stub_sym, "00008052c0035fd6"
+                    return False
+                staged.append((tmp_bin, os.path.join(system, sys_rel), mode))
+        else:
+            all_ok = False
+
+        if not all_ok:
+            staged.clear()
+            try:
+                with Ext4Filesystem(payload_img) as ext4:
+                    for apex_rel, (sys_rel, mode, patches, stub_sym) in (
+                        patch_set.items()
                     ):
-                        return False
-                    staged.append(
-                        (tmp_bin, os.path.join(system, sys_rel), mode)
-                    )
-        except (OSError, Ext4Error) as e:
-            ctx.log(f"tethering bpf compat: cannot read APEX ({e})")
-            return False
+                        inode = ext4.lookup(apex_rel)
+                        if not inode or not inode.is_file:
+                            ctx.log(
+                                f"tethering bpf compat: {apex_rel} missing "
+                                "in APEX, skipping"
+                            )
+                            return False
+                        tmp_bin = os.path.join(
+                            tmp, os.path.basename(sys_rel)
+                        )
+                        with open(tmp_bin, "wb") as out_f:
+                            ext4.write_file(inode, out_f)
+                        with open(tmp_bin, "rb") as chk_f:
+                            patched = apply_bpf_patches(chk_f.read(), patches)
+                        if patched is None:
+                            ctx.log(
+                                f"tethering bpf compat: pattern not found "
+                                f"in {apex_rel}, skipping"
+                            )
+                            return False
+                        with open(tmp_bin, "wb") as out_f:
+                            out_f.write(patched)
+                        if stub_sym and not patch_elf_symbol(
+                            ctx, tmp_bin, stub_sym, "00008052c0035fd6"
+                        ):
+                            return False
+                        staged.append(
+                            (tmp_bin, os.path.join(system, sys_rel), mode)
+                        )
+            except (OSError, Ext4Error) as e:
+                ctx.log(f"tethering bpf compat: cannot read APEX ({e})")
+                return False
 
         for src_path, dst_path, mode in staged:
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
@@ -396,22 +442,47 @@ def prepare_tethering_jar_compat(
         payload_img = os.path.join(tmp, "apex_payload.img")
         if not extract_tethering_apex_payload(candidates[0], payload_img):
             return False
-        try:
-            with Ext4Filesystem(payload_img) as ext4:
-                inode = ext4.lookup(apex_rel)
-                if not inode or not inode.is_file:
-                    ctx.log(
-                        f"tethering jar compat: {apex_rel} missing in APEX"
-                    )
-                    return False
-                raw_buf = io.BytesIO()
-                ext4.write_file(inode, raw_buf)
-        except (OSError, Ext4Error) as e:
-            ctx.log(f"tethering jar compat: cannot read APEX ({e})")
-            return False
+        raw_bytes: bytes | None = None
+        fast_helper = fsops._find_fast_helper()
+        if fast_helper:
+            import subprocess
+
+            tmp_jar = os.path.join(tmp, "apex_jar.jar")
+            res = subprocess.run(
+                [
+                    fast_helper,
+                    "ext4-cat",
+                    "--image",
+                    payload_img,
+                    "--path",
+                    apex_rel,
+                    "--output",
+                    tmp_jar,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and os.path.isfile(tmp_jar):
+                with open(tmp_jar, "rb") as jf:
+                    raw_bytes = jf.read()
+        if raw_bytes is None:
+            try:
+                with Ext4Filesystem(payload_img) as ext4:
+                    inode = ext4.lookup(apex_rel)
+                    if not inode or not inode.is_file:
+                        ctx.log(
+                            f"tethering jar compat: {apex_rel} missing in APEX"
+                        )
+                        return False
+                    raw_buf = io.BytesIO()
+                    ext4.write_file(inode, raw_buf)
+                    raw_bytes = raw_buf.getvalue()
+            except (OSError, Ext4Error) as e:
+                ctx.log(f"tethering jar compat: cannot read APEX ({e})")
+                return False
 
         patched = patch_jar_method_return_false(
-            raw_buf.getvalue(), class_desc, method_name
+            raw_bytes, class_desc, method_name
         )
         if patched is None:
             ctx.log(

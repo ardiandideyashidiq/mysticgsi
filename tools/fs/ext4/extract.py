@@ -3,6 +3,9 @@ Extracts the tree of an ext2/3/4 image into a host directory.
 """
 
 import os
+import subprocess
+
+import fsops
 
 from ...host import posix
 from .filesystem import ROOT_INODE, Ext4Error, Ext4Filesystem
@@ -49,6 +52,23 @@ def extract_ext4(image_path: str, output_dir: str, logger=None) -> bool:
     if not os.path.isfile(image_path):
         return False
     log = logger or (lambda message: None)
+
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        res = subprocess.run(
+            [
+                fast_helper,
+                "extract-ext4",
+                "--image",
+                image_path,
+                "--output",
+                output_dir,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return True
 
     try:
         fs = Ext4Filesystem(image_path)

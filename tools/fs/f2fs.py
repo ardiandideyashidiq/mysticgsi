@@ -3,6 +3,9 @@
 import os
 import stat
 import struct
+import subprocess
+
+import fsops
 
 from ..host import posix
 from ..host.env import enable_case_sensitive
@@ -514,6 +517,28 @@ def _extract_tree(fs, output_dir):
 def extract_f2fs(image_path: str, output_dir: str, logger=None) -> bool:
     """Extract files, directories and links without mounting the image."""
     log = logger or (lambda message: None)
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper and os.path.isfile(image_path):
+        os.makedirs(
+            output_dir,
+            mode=0o700 if os.name == "nt" else 0o777,
+            exist_ok=True,
+        )
+        enable_case_sensitive(output_dir)
+        res = subprocess.run(
+            [
+                fast_helper,
+                "extract-f2fs",
+                "--image",
+                image_path,
+                "--output",
+                output_dir,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return True
     try:
         with F2FSFilesystem(image_path) as fs:
             _extract_tree(fs, output_dir)

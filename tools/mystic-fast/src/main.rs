@@ -18,7 +18,10 @@ fn usage() -> ! {
          mystic-fast extract-payload --payload PATH --output DIR [--offset N] [--partitions P1,P2]\n  \
          mystic-fast unsparse --output PATH [--supplied] IN...\n  \
          mystic-fast unpack-super --super PATH --output DIR [--partitions P1,P2]\n  \
-         mystic-fast sdat --transfer-list PATH --output PATH"
+         mystic-fast sdat --transfer-list PATH --output PATH\n  \
+         mystic-fast extract-ext4 --image IMG --output DIR\n  \
+         mystic-fast ext4-cat --image IMG --path PATH --output PATH\n  \
+         mystic-fast extract-f2fs --image IMG --output DIR"
     );
     process::exit(2);
 }
@@ -369,6 +372,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if !ok {
                 process::exit(4);
             }
+        }
+        "extract-ext4" => {
+            let mut image: Option<PathBuf> = None;
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--output" => output = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(output)) = (image, output) else {
+                usage();
+            };
+            mystic_fast::ext4_read::extract_ext4(&image, &output).map_err(io_or_msg)?;
+        }
+        "ext4-cat" => {
+            let mut image: Option<PathBuf> = None;
+            let mut rel_path: Option<String> = None;
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--path" => rel_path = Some(next_val(&mut args, "--path")),
+                    "--output" => output = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(rel_path), Some(output)) = (image, rel_path, output) else {
+                usage();
+            };
+            mystic_fast::ext4_read::ext4_cat(&image, &rel_path, &output).map_err(io_or_msg)?;
+        }
+        "extract-f2fs" => {
+            let mut image: Option<PathBuf> = None;
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--output" => output = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(output)) = (image, output) else {
+                usage();
+            };
+            mystic_fast::f2fs_read::extract_f2fs(&image, &output).map_err(io_or_msg)?;
         }
         _ => usage(),
     }

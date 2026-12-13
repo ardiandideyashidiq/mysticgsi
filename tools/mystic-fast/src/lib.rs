@@ -3,6 +3,8 @@ pub mod dex;
 pub mod erofs;
 pub mod erofs_build;
 pub mod ext4;
+pub mod ext4_read;
+pub mod f2fs_read;
 pub mod fsops;
 pub mod isa;
 pub mod payload;

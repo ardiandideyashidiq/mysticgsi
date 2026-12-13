@@ -424,7 +424,9 @@ impl ErofsImage {
                     } else {
                         p_data
                     };
-                    let decompressed = lz4_flex::block::decompress(comp_slice, uncomp_len)
+                    // EROFS LZ4 pclusters may decode a few bytes past uncomp_len;
+                    // give lz4_flex headroom and slice to uncomp_len below.
+                    let decompressed = lz4_flex::block::decompress(comp_slice, uncomp_len + 16 * lclustersize)
                         .map_err(|e| format!("lz4 decompress failed at nid {}: {e}", inode.nid))?;
                     let n = decompressed.len().min(uncomp_len);
                     out[logical_start..logical_start + n].copy_from_slice(&decompressed[..n]);
@@ -465,12 +467,18 @@ impl ErofsImage {
         lclusterbits: usize,
         h_advise: u16,
     ) -> Result<Vec<LCluster>, String> {
-        let _ = (lclusterbits, h_advise);
-        let mut out = Vec::with_capacity(count);
+        const Z_EROFS_ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
+        const Z_EROFS_ADVISE_BIG_PCLUSTER_2: u16 = 0x0004;
+        const Z_EROFS_LI_D0_CBLKCNT: u16 = 1 << 11;
+
+        let _ = lclusterbits;
+        let big_pcluster = (h_advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0;
+
+        // Pass 1: unpack (ltype, lo, optional pack_start_blk) for every lcluster.
+        let mut raw_entries: Vec<(u16, u16, Option<u32>)> = Vec::with_capacity(count);
         let mut pos = ext_base;
         let mut i = 0usize;
 
-        // Initial 4B packs until 32-byte aligned (if compacted_2b is enabled).
         let head_bytes = if compacted_2b {
             (32 - (ext_base % 32)) % 32
         } else {
@@ -481,14 +489,13 @@ impl ErofsImage {
             if i >= count {
                 break;
             }
-            self.decode_4b_pack(pos, count, &mut i, &mut out)?;
+            self.decode_4b_pack_raw(pos, count, &mut i, &mut raw_entries)?;
             pos += 8;
         }
 
-        // 32-byte compacted_2b packs (16 lclusters each).
         while compacted_2b && (count - i) >= 16 {
             let pack = self.mmap.get(pos..pos + 32).ok_or("2B pack OOB")?;
-            let mut cur_blk = read_u32(pack, 28);
+            let pack_blk = read_u32(pack, 28);
             for j in 0..16 {
                 let bit_pos = j * 14;
                 let byte_idx = bit_pos / 8;
@@ -504,53 +511,49 @@ impl ErofsImage {
                 let v = ((raw_u32 >> bit_shift) & 0x3FFF) as u16;
                 let ltype = (v >> 12) & 3;
                 let lo = v & 0x0FFF;
-                let (b, cb) = if ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-                    (0, 0)
-                } else {
-                    cur_blk += 1;
-                    (cur_blk, 1)
-                };
-                out.push(LCluster {
-                    ltype,
-                    clusterofs: lo,
-                    blkaddr: b,
-                    compressedblks: cb,
-                });
+                raw_entries.push((ltype, lo, if j == 0 { Some(pack_blk) } else { None }));
                 i += 1;
             }
             pos += 32;
         }
 
-        // Remaining 4B packs (2 lclusters per 8 bytes).
         while i < count {
-            self.decode_4b_pack(pos, count, &mut i, &mut out)?;
+            self.decode_4b_pack_raw(pos, count, &mut i, &mut raw_entries)?;
             pos += 8;
         }
 
-        Ok(out)
-    }
-
-    fn decode_4b_pack(
-        &self,
-        pos: usize,
-        count: usize,
-        i: &mut usize,
-        out: &mut Vec<LCluster>,
-    ) -> Result<(), String> {
-        let pack = self.mmap.get(pos..pos + 8).ok_or("4B pack OOB")?;
-        let mut cur_blk = read_u32(pack, 4);
-        for slot in 0..2 {
-            if *i >= count {
-                break;
+        // Pass 2: resolve compressedblks (including BIG_PCLUSTER CBLKCNT lookahead) and blkaddr.
+        let mut out = Vec::with_capacity(count);
+        let mut cur_blk = 0u32;
+        for idx in 0..raw_entries.len() {
+            let (ltype, lo, pack_blk) = raw_entries[idx];
+            if let Some(pb) = pack_blk {
+                cur_blk = pb;
+                // If slot 0 of a pack is a NONHEAD with CBLKCNT, pack_blk is the
+                // preceding HEAD's start block; advance cur_blk past that pcluster.
+                if big_pcluster
+                    && ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD
+                    && (lo & Z_EROFS_LI_D0_CBLKCNT) != 0
+                {
+                    cur_blk = cur_blk.wrapping_add(u32::from(lo & !Z_EROFS_LI_D0_CBLKCNT));
+                }
             }
-            let v = read_u16(pack, slot * 2);
-            let ltype = (v >> 12) & 3;
-            let lo = v & 0x0FFF;
             let (b, cb) = if ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
                 (0, 0)
             } else {
-                cur_blk += 1;
-                (cur_blk, 1)
+                let cb = if big_pcluster
+                    && (ltype == Z_EROFS_LCLUSTER_TYPE_HEAD1 || ltype == Z_EROFS_LCLUSTER_TYPE_HEAD2)
+                    && idx + 1 < raw_entries.len()
+                    && raw_entries[idx + 1].0 == Z_EROFS_LCLUSTER_TYPE_NONHEAD
+                    && (raw_entries[idx + 1].1 & Z_EROFS_LI_D0_CBLKCNT) != 0
+                {
+                    u32::from(raw_entries[idx + 1].1 & !Z_EROFS_LI_D0_CBLKCNT)
+                } else {
+                    1
+                };
+                let b = cur_blk;
+                cur_blk = cur_blk.wrapping_add(cb);
+                (b, cb)
             };
             out.push(LCluster {
                 ltype,
@@ -558,6 +561,28 @@ impl ErofsImage {
                 blkaddr: b,
                 compressedblks: cb,
             });
+        }
+
+        Ok(out)
+    }
+
+    fn decode_4b_pack_raw(
+        &self,
+        pos: usize,
+        count: usize,
+        i: &mut usize,
+        out: &mut Vec<(u16, u16, Option<u32>)>,
+    ) -> Result<(), String> {
+        let pack = self.mmap.get(pos..pos + 8).ok_or("4B pack OOB")?;
+        let pack_blk = read_u32(pack, 4);
+        for slot in 0..2 {
+            if *i >= count {
+                break;
+            }
+            let v = read_u16(pack, slot * 2);
+            let ltype = (v >> 12) & 3;
+            let lo = v & 0x0FFF;
+            out.push((ltype, lo, if slot == 0 { Some(pack_blk) } else { None }));
             *i += 1;
         }
         Ok(())

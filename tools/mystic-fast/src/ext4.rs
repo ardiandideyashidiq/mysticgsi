@@ -1238,23 +1238,34 @@ pub fn populate_ext4(
     let total_files = file_indices.len();
     let done_files = AtomicUsize::new(0);
     let done_bytes = AtomicU64::new(0);
+    let erofs_hits = AtomicUsize::new(0);
+    let erofs_hit_bytes = AtomicU64::new(0);
+    let fuse_fallbacks = AtomicUsize::new(0);
+    let fuse_fallback_bytes = AtomicU64::new(0);
     let t_data_start = Instant::now();
     let last_log = Mutex::new(t_data_start);
     file_indices
         .par_iter()
         .try_for_each(|&idx| -> Result<(), String> {
             if let NodeKind::File { ref host_path, size } = nodes[idx].kind {
-                let mut buf = fast_erofs
-                    .as_ref()
-                    .and_then(|fe| {
-                        host_path
-                            .strip_prefix(source_dir)
-                            .ok()
-                            .and_then(|rel| fe.read_unmodified(rel, size))
-                    })
-                    .map(Ok)
-                    .unwrap_or_else(|| fs::read(host_path))
-                    .map_err(|e| format!("failed to read source file: {e}"))?;
+                let mut buf = match fast_erofs.as_ref().and_then(|fe| {
+                    host_path
+                        .strip_prefix(source_dir)
+                        .ok()
+                        .and_then(|rel| fe.read_unmodified(rel, size))
+                }) {
+                    Some(b) => {
+                        erofs_hits.fetch_add(1, Ordering::Relaxed);
+                        erofs_hit_bytes.fetch_add(size, Ordering::Relaxed);
+                        b
+                    }
+                    None => {
+                        fuse_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        fuse_fallback_bytes.fetch_add(size, Ordering::Relaxed);
+                        fs::read(host_path)
+                            .map_err(|e| format!("failed to read source file: {e}"))?
+                    }
+                };
                 let padded = (size as usize).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
                 buf.resize(padded, 0);
                 Ext4Image::write_blocks_at(img_file, &nodes[idx].data_blocks, &buf)
@@ -1288,9 +1299,13 @@ pub fn populate_ext4(
         })?;
     let t_data = t0.elapsed();
     eprintln!(
-        "[populate-ext4] Wrote {:.1} MB in {:.2}s; writing dirs & inodes...",
+        "[populate-ext4] Wrote {:.1} MB in {:.2}s (erofs={} files/{:.1} MB, fallback={} files/{:.1} MB); writing dirs & inodes...",
         total_file_bytes as f64 / (1024.0 * 1024.0),
         (t_data - t_walk).as_secs_f64(),
+        erofs_hits.load(Ordering::Relaxed),
+        erofs_hit_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+        fuse_fallbacks.load(Ordering::Relaxed),
+        fuse_fallback_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
     );
 
     // Allocate and write directory blocks and long symlinks.

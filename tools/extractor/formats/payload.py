@@ -11,6 +11,9 @@ import tempfile
 import lzma
 import os
 import struct
+import subprocess
+
+import fsops
 
 from .delta import apply_bsdiff
 from .puff import apply_puffdiff, find_puffpatch
@@ -443,6 +446,34 @@ def extract_payload(
         return []
     if pb is None:
         raise PayloadError("protobuf package required for payload.bin")
+
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        cmd = [
+            fast_helper,
+            "extract-payload",
+            "--payload",
+            payload_path,
+            "--output",
+            output_dir,
+            "--offset",
+            str(offset),
+        ]
+        if target_partitions is not None:
+            cmd.extend(["--partitions", ",".join(sorted(target_partitions))])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            extracted_fast = [line for line in res.stdout.splitlines() if line]
+            if logger:
+                for path in extracted_fast:
+                    name = os.path.splitext(os.path.basename(path))[0]
+                    logger(f"Extracted payload partition {name}")
+            return extracted_fast
+        if res.returncode != 3:
+            msg = res.stderr.strip().removeprefix("mystic-fast: ")
+            raise PayloadError(
+                msg or f"mystic-fast extract-payload failed ({res.returncode})"
+            )
 
     os.makedirs(output_dir, exist_ok=True)
     extracted: List[str] = []

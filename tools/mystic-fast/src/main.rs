@@ -14,7 +14,8 @@ fn usage() -> ! {
          mystic-fast erofs-index --image IMG\n  \
          mystic-fast erofs-cat --image IMG --path PATH\n  \
          mystic-fast scan-cpu-features PATH...\n  \
-         mystic-fast patch-dex --dex FILE... --patch CLS:METH:NEW_HEX[:OLD_HEX]..."
+         mystic-fast patch-dex --dex FILE... --patch CLS:METH:NEW_HEX[:OLD_HEX]...\n  \
+         mystic-fast extract-payload --payload PATH --output DIR [--offset N] [--partitions P1,P2]"
     );
     process::exit(2);
 }
@@ -227,6 +228,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 usage();
             }
             mystic_fast::dex::patch_dex_cli(&dex_paths, &patches).map_err(io_or_msg)?;
+        }
+        "extract-payload" => {
+            let mut payload_path: Option<PathBuf> = None;
+            let mut output_dir: Option<PathBuf> = None;
+            let mut offset: u64 = 0;
+            let mut targets: Option<std::collections::HashSet<String>> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--payload" => payload_path = Some(PathBuf::from(next_val(&mut args, "--payload"))),
+                    "--output" => output_dir = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    "--offset" => {
+                        offset = next_val(&mut args, "--offset")
+                            .parse()
+                            .unwrap_or_else(|_| usage());
+                    }
+                    "--partitions" => {
+                        let raw = next_val(&mut args, "--partitions");
+                        let set = raw
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect::<std::collections::HashSet<_>>();
+                        targets = Some(set);
+                    }
+                    _ => usage(),
+                }
+            }
+            let (Some(payload_path), Some(output_dir)) = (payload_path, output_dir) else {
+                usage();
+            };
+            match mystic_fast::payload::extract_payload(
+                &payload_path,
+                &output_dir,
+                offset,
+                targets.as_ref(),
+            ) {
+                Ok(paths) => {
+                    for p in paths {
+                        println!("{}", p.display());
+                    }
+                }
+                Err(mystic_fast::payload::PayloadErr::Fallback(msg)) => {
+                    eprintln!("mystic-fast: {msg}");
+                    process::exit(3);
+                }
+                Err(mystic_fast::payload::PayloadErr::Fatal(msg)) => {
+                    return Err(io_or_msg(msg));
+                }
+            }
         }
         _ => usage(),
     }

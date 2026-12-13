@@ -72,10 +72,23 @@ PAIRED_32BIT_PROGRAMS = ("linker", "linker_asan")
 
 def find_32bit_only_programs(bin_dirs: Iterable[str]) -> list[str]:
     """Programs in bin_dirs that exist only as 32-bit ELF executables."""
+    dirs = [d for d in bin_dirs if os.path.isdir(d)]
+    if not dirs:
+        return []
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper:
+        import subprocess
+
+        res = subprocess.run(
+            [fast_helper, "scan-32bit-programs", *dirs],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return [line for line in res.stdout.splitlines() if line]
+
     found = set()
-    for bin_dir in bin_dirs:
-        if not os.path.isdir(bin_dir):
-            continue
+    for bin_dir in dirs:
         for name in os.listdir(bin_dir):
             path = os.path.join(bin_dir, name)
             if (

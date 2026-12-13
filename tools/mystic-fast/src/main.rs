@@ -25,7 +25,8 @@ fn usage() -> ! {
          mystic-fast extract-apex-payload --apex PATH --output PATH\n  \
          mystic-fast patch-jar --input PATH --output PATH --patch CLS:METH:NEW_HEX[:OLD_HEX]...\n  \
          mystic-fast read-labels --image IMG --type ext2|ext3|ext4|erofs|f2fs\n  \
-         mystic-fast filter-context-gaps --system-dir DIR --contexts FILE --labels FILE --mount-point MP --output FILE"
+         mystic-fast filter-context-gaps --system-dir DIR --contexts FILE --labels FILE --mount-point MP --output FILE\n  \
+         mystic-fast scan-32bit-programs DIR..."
     );
     process::exit(2);
 }
@@ -515,6 +516,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &output,
             )
             .map_err(io_or_msg)?;
+        }
+        "scan-32bit-programs" => {
+            let dirs: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            if dirs.is_empty() {
+                usage();
+            }
+            mystic_fast::isa::scan_32bit_programs_cli(&dirs);
         }
         _ => usage(),
     }

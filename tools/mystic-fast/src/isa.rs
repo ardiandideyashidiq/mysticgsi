@@ -183,3 +183,84 @@ pub fn scan_cpu_features_cli(paths: &[std::path::PathBuf]) {
         }
     }
 }
+
+pub fn scan_32bit_programs_cli(bin_dirs: &[std::path::PathBuf]) {
+    let mut candidates = Vec::new();
+    for dir in bin_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.ends_with("32") || matches!(name_str, "linker" | "linker_asan") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            candidates.push((name_str.to_owned(), path));
+        }
+    }
+
+    let mut found: Vec<String> = candidates
+        .par_iter()
+        .filter_map(|(name, path)| {
+            let mut f = File::open(path).ok()?;
+            let mut hdr = [0u8; 5];
+            f.read_exact(&mut hdr).ok()?;
+            if hdr == *b"\x7fELF\x01" {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    for name in found {
+        println!("{name}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_32bit_filters_correctly() {
+        let dir = std::env::temp_dir().join(format!("mystic-isa-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("app32"), b"\x7fELF\x01\x01").unwrap();
+        std::fs::write(dir.join("linker"), b"\x7fELF\x01\x01").unwrap();
+        std::fs::write(dir.join("daemon64"), b"\x7fELF\x02\x01").unwrap();
+        std::fs::write(dir.join("legacy"), b"\x7fELF\x01\x01").unwrap();
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_str().unwrap();
+                !s.ends_with("32") && s != "linker" && s != "linker_asan"
+            })
+            .filter(|e| {
+                let mut f = File::open(e.path()).unwrap();
+                let mut hdr = [0u8; 5];
+                f.read_exact(&mut hdr).is_ok() && hdr == *b"\x7fELF\x01"
+            })
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["legacy"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -7,6 +7,9 @@ from typing import Dict, Optional
 import os
 import stat
 import struct
+import subprocess
+
+import fsops
 
 from .ext4 import Ext4Error, Ext4Filesystem
 from .ext4.filesystem import ROOT_INODE
@@ -212,6 +215,28 @@ def read_labels(image_path: str, fs_type: str, logger=None) -> Optional[Dict[str
     Maps every path in an ext4, EROFS, or F2FS image ("/" for its root) to its
     SELinux label. Returns None if the labels can't be read.
     """
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper and fs_type in ("ext2", "ext3", "ext4", "erofs", "f2fs"):
+        res = subprocess.run(
+            [
+                fast_helper,
+                "read-labels",
+                "--image",
+                image_path,
+                "--type",
+                fs_type,
+            ],
+            capture_output=True,
+        )
+        if res.returncode == 0:
+            parts = res.stdout.split(b"\0")
+            labels = {}
+            for i in range(0, len(parts) - 1, 2):
+                p = os.fsdecode(parts[i])
+                lbl = parts[i + 1].decode("ascii", "replace")
+                labels[p] = lbl
+            return labels
+
     try:
         if fs_type in ("ext2", "ext3", "ext4"):
             with Ext4Filesystem(image_path) as fs:

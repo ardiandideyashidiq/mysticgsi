@@ -5,6 +5,10 @@ SELinux file_contexts generation for the system image.
 from typing import Callable, Dict, List, Optional
 import os
 import re
+import subprocess
+import tempfile
+
+import fsops
 
 EXTRA_FILE_CONTEXTS: List[str] = [
     r"/firmware(/.*)?         u:object_r:firmware_file:s0",
@@ -194,6 +198,39 @@ def _stock_label_gaps(
     label their partition image had. Paths the ROM's rules (and the patches
     applied to them) do cover keep getting labelled by those rules.
     """
+    fast_helper = fsops._find_fast_helper()
+    if fast_helper and stock_labels:
+        with tempfile.TemporaryDirectory(prefix="ctx_gaps_") as tmp:
+            ctx_file = os.path.join(tmp, "contexts")
+            lbl_file = os.path.join(tmp, "labels.nul")
+            out_file = os.path.join(tmp, "gaps")
+            with open(ctx_file, "w", encoding="utf-8") as f:
+                f.writelines(f"{line}\n" for line in contexts)
+            with open(lbl_file, "wb") as f:
+                for p, lbl in stock_labels.items():
+                    f.write(os.fsencode(p) + b"\0" + lbl.encode("utf-8") + b"\0")
+            res = subprocess.run(
+                [
+                    fast_helper,
+                    "filter-context-gaps",
+                    "--system-dir",
+                    system_dir,
+                    "--contexts",
+                    ctx_file,
+                    "--labels",
+                    lbl_file,
+                    "--mount-point",
+                    mount_point,
+                    "--output",
+                    out_file,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and os.path.isfile(out_file):
+                with open(out_file, encoding="utf-8") as f:
+                    return [line.rstrip("\n") for line in f if line.rstrip("\n")]
+
     covered = _covered_by(contexts)
     gaps = []
     for path, label in sorted(stock_labels.items()):

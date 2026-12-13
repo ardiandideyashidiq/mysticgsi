@@ -23,7 +23,9 @@ fn usage() -> ! {
          mystic-fast ext4-cat --image IMG --path PATH --output PATH\n  \
          mystic-fast extract-f2fs --image IMG --output DIR\n  \
          mystic-fast extract-apex-payload --apex PATH --output PATH\n  \
-         mystic-fast patch-jar --input PATH --output PATH --patch CLS:METH:NEW_HEX[:OLD_HEX]..."
+         mystic-fast patch-jar --input PATH --output PATH --patch CLS:METH:NEW_HEX[:OLD_HEX]...\n  \
+         mystic-fast read-labels --image IMG --type ext2|ext3|ext4|erofs|f2fs\n  \
+         mystic-fast filter-context-gaps --system-dir DIR --contexts FILE --labels FILE --mount-point MP --output FILE"
     );
     process::exit(2);
 }
@@ -462,6 +464,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if !ok {
                 process::exit(4);
             }
+        }
+        "read-labels" => {
+            let mut image: Option<PathBuf> = None;
+            let mut fs_type: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--image" => image = Some(PathBuf::from(next_val(&mut args, "--image"))),
+                    "--type" => fs_type = Some(next_val(&mut args, "--type")),
+                    _ => usage(),
+                }
+            }
+            let (Some(image), Some(fs_type)) = (image, fs_type) else {
+                usage();
+            };
+            mystic_fast::contexts::read_labels_cli(&image, &fs_type).map_err(io_or_msg)?;
+        }
+        "filter-context-gaps" => {
+            let mut system_dir: Option<PathBuf> = None;
+            let mut contexts_file: Option<PathBuf> = None;
+            let mut labels_file: Option<PathBuf> = None;
+            let mut mount_point = String::from("/");
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.to_string_lossy().as_ref() {
+                    "--system-dir" => {
+                        system_dir = Some(PathBuf::from(next_val(&mut args, "--system-dir")))
+                    }
+                    "--contexts" => {
+                        contexts_file = Some(PathBuf::from(next_val(&mut args, "--contexts")))
+                    }
+                    "--labels" => {
+                        labels_file = Some(PathBuf::from(next_val(&mut args, "--labels")))
+                    }
+                    "--mount-point" => mount_point = next_val(&mut args, "--mount-point"),
+                    "--output" => output = Some(PathBuf::from(next_val(&mut args, "--output"))),
+                    _ => usage(),
+                }
+            }
+            let (Some(system_dir), Some(contexts_file), Some(labels_file), Some(output)) =
+                (system_dir, contexts_file, labels_file, output)
+            else {
+                usage();
+            };
+            mystic_fast::contexts::filter_context_gaps(
+                &system_dir,
+                &contexts_file,
+                &labels_file,
+                &mount_point,
+                &output,
+            )
+            .map_err(io_or_msg)?;
         }
         _ => usage(),
     }

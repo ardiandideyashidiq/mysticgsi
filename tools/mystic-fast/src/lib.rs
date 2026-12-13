@@ -1,4 +1,5 @@
 pub mod avb;
+pub mod contexts;
 pub mod dex;
 pub mod erofs;
 pub mod erofs_build;

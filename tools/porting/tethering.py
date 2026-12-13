@@ -126,6 +126,21 @@ def prepare_tethering_bpf_compat(
                     text=True,
                 )
                 if res.returncode != 0:
+                    erofs_path = "/" + apex_rel.lstrip("/")
+                    with open(tmp_bin, "wb") as erofs_out:
+                        res = subprocess.run(
+                            [
+                                fast_helper,
+                                "erofs-cat",
+                                "--image",
+                                payload_img,
+                                "--path",
+                                erofs_path,
+                            ],
+                            stdout=erofs_out,
+                            stderr=subprocess.PIPE,
+                        )
+                if res.returncode != 0:
                     all_ok = False
                     break
                 with open(tmp_bin, "rb") as chk_f:
@@ -537,3 +552,140 @@ def prepare_tethering_jar_compat(
         fsops.copy_file(tmp_jar, dst_path)
         os.chmod(dst_path, 0o644)
     return True
+
+
+_PKB110_BPF_HEXPATCHES: BpfPatchSet = {
+    "bin/netbpfload": (
+        "bin/netbpfload_pkb110",
+        0o755,
+        (
+            # "Android 25Q2 requires kernel 5.4." gate: NOP tbz w0, #0.
+            (
+                "a000805281008052e2031f2abe060094e0160036",
+                "a000805281008052e2031f2abe0600941f2003d5",
+            ),
+            # Non-optional prog load failure: unconditional b 0xc824.
+            (
+                "f73740f968034bb868c7ff363c008052",
+                "f73740f968034bb83bfeff173c008052",
+            ),
+            # isAtLeast25Q2 flag store (api>35): NOP strb w12, [x13, #0x7c].
+            (
+                "28d101396ae10139acf10139c81640f9",
+                "28d101396ae101391f2003d5c81640f9",
+            ),
+            # Shared failure epilogue: jump to done path (0xdb38) which sets
+            # bpf.progs_loaded=1 and exits 0 instead of returning 1.
+            (
+                "c00080529718009420008052681740f9",
+                "c000805297180094b4feff17681740f9",
+            ),
+            # Critical-failure path: skip sleep(20) and jump to 0xe068 -> done.
+            (
+                "8002805288170094fb2f40f94000805218feff17",
+                "1f2003d51f2003d5fb2f40f90000805217feff17",
+            ),
+            # Transfer-of-control execve calls (uprobestatsbpfload,
+            # /system/bin/bpfloader): NOP so execution falls into exit-0 path.
+            (
+                "e02b803d77170094a2ffffb0",
+                "e02b803d1f2003d5a2ffffb0",
+            ),
+            (
+                "e02b803d681700949b160094",
+                "e02b803d1f2003d59b160094",
+            ),
+        ),
+        None,
+    ),
+    "lib64/libnetd_updatable.so": (
+        "lib64/libnetd_updatable_pkb110.so",
+        0o644,
+        (
+            # "25Q2+ platform with kernel version < 5.4.0 is unsupported": NOP.
+            (
+                "687a40b989c27e111f01096bc9430054",
+                "687a40b989c27e111f01096b1f2003d5",
+            ),
+            # isAtLeast25Q2 flag store: NOP strb w10, [x13, #0x68].
+            (
+                "ead79f1a6d0000908bc1013928d10139aaa10139",
+                "ead79f1a6d0000908bc1013928d101391f2003d5",
+            ),
+        ),
+        None,
+    ),
+}
+
+_PKB110_NETD_HEXPATCHES = (
+    # netd: keep running if libnetd_updatable_init fails on <5.4 kernels.
+    (
+        "c00080524d050194200080529b070194",
+        "c00080524d050194200080521f2003d5",
+    ),
+)
+
+_PKB110_X670_RC = (
+    "on post-fs-data && property:ro.product.vendor.device=Infinix-X670\n"
+    "    mount none /system/bin/netbpfload_pkb110 "
+    "/apex/com.android.tethering/bin/netbpfload bind\n"
+    "    mount none /system/lib64/libnetd_updatable_pkb110.so "
+    "/apex/com.android.tethering/lib64/libnetd_updatable.so bind\n"
+)
+
+
+def apply_pkb110_bpf_compat(ctx: PatchContext) -> None:
+    """Stage 4.19-kernel tethering BPF compat for PKB110 on Infinix-X670."""
+    if not ctx.is_android_at_least(16):
+        return
+    if not prepare_tethering_bpf_compat(ctx, _PKB110_BPF_HEXPATCHES):
+        return
+
+    system = ctx.system_root()
+    netd_path = os.path.join(system, "bin", "netd")
+    try:
+        with open(netd_path, "rb") as f:
+            patched = apply_bpf_patches(f.read(), _PKB110_NETD_HEXPATCHES)
+        if patched is not None:
+            with open(netd_path, "wb") as f:
+                f.write(patched)
+    except OSError as e:
+        ctx.log(f"netd patch: cannot read {netd_path} ({e})")
+
+    cil_path = os.path.join(system, "etc/selinux/plat_sepolicy.cil")
+    cil_rules = (
+        "(allow init bpfloader_exec (file (mounton)))\n",
+        "(allow init system_lib_file (file (mounton)))\n",
+    )
+    try:
+        with open(cil_path) as f:
+            cil_text = f.read()
+        missing = [r for r in cil_rules if r.strip() not in cil_text]
+        if missing:
+            if cil_text and not cil_text.endswith("\n"):
+                cil_text += "\n"
+            with open(cil_path, "w") as f:
+                f.write(cil_text + "".join(missing))
+    except OSError as e:
+        ctx.log(f"tethering mounton policy: cannot update {cil_path} ({e})")
+
+    fc_path = os.path.join(system, "etc/selinux/plat_file_contexts")
+    fc_rule = "/system/bin/netbpfload_pkb110\tu:object_r:bpfloader_exec:s0\n"
+    try:
+        with open(fc_path) as f:
+            fc_text = f.read()
+        if "netbpfload_pkb110" not in fc_text:
+            if fc_text and not fc_text.endswith("\n"):
+                fc_text += "\n"
+            with open(fc_path, "w") as f:
+                f.write(fc_text + fc_rule)
+    except OSError as e:
+        ctx.log(f"netbpfload label: cannot update {fc_path} ({e})")
+
+    rc_dir = os.path.join(system, "etc/init")
+    os.makedirs(rc_dir, exist_ok=True)
+    rc_path = os.path.join(rc_dir, "init.pkb110_x670.rc")
+    with open(rc_path, "w") as f:
+        f.write(_PKB110_X670_RC)
+    os.chmod(rc_path, 0o644)
+    ctx.log("Staged PKB110 4.19 BPF compat for Infinix-X670")

@@ -3,7 +3,7 @@ from collections.abc import Iterable
 
 import fsops
 
-from . import assets, vendors
+from . import assets, tethering, vendors
 from .context import PatchContext
 
 
@@ -16,6 +16,7 @@ def run(ctx: PatchContext) -> None:
     assets.apply_generic_patches(ctx)
     assets.copy_missing_vndks(ctx)
     assets.apply_rom_patches(ctx)
+    tethering.apply_pkb110_bpf_compat(ctx)
     put_mystic_build_display_id(ctx)
 
     strip_reboot_on_failure(ctx)

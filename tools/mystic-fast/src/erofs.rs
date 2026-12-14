@@ -558,8 +558,16 @@ impl ErofsImage {
                 } else {
                     1
                 };
-                let b = cur_blk;
-                cur_blk = cur_blk.wrapping_add(cb);
+                let (b, cb) = if big_pcluster {
+                    let b = cur_blk;
+                    cur_blk = cur_blk.wrapping_add(cb);
+                    (b, cb)
+                } else {
+                    // Without BIG_PCLUSTER, pack_blk is the block address
+                    // before the pack's first HEAD/PLAIN, so advance first.
+                    cur_blk = cur_blk.wrapping_add(1);
+                    (cur_blk, 1)
+                };
                 (b, cb)
             };
             out.push(LCluster {
